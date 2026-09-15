@@ -125,10 +125,17 @@ impl IC3 {
         (state, input)
     }
 
+    /// extract invariants in originl variable space, for dumping.
     pub fn invariant(&self) -> Vec<LitVec> {
         self.inner_invariant()
-            .iter()
-            .map(|l| l.map_var(|l| self.rst.restore_var(l)))
+            .into_iter()
+            .filter_map(|cube| {
+                let mut restored = LitVec::new_with_cap(cube.len());
+                for lit in cube {
+                    restored.push(self.rst.try_restore(lit)?);
+                }
+                Some(restored)
+            })
             .collect()
     }
 }

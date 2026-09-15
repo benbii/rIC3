@@ -11,7 +11,7 @@ use logicrs::{Lit, LitOrdVec, LitVec, Var};
 use proofoblig::{Po, Poq};
 use rand::{SeedableRng, rngs::SmallRng};
 use serde::{Deserialize, Serialize};
-use std::{process::exit, sync::Arc};
+use std::{path::PathBuf, process::exit, sync::Arc};
 
 mod activity;
 mod frame;
@@ -77,9 +77,9 @@ pub struct IC3Config {
     /// predicate property
     #[arg(long = "pred-prop", default_value_t = false)]
     pub pred_prop: bool,
-    // stream infinity-frame lemmas as DIMACS-like clauses (append mode)
-    // #[arg(long = "inv-dump")]
-    // pub inv_dump: Option<PathBuf>,
+    /// Dump the invariant after IC3 terminates
+    #[arg(long = "inv-dump")]
+    pub inv_dump: Option<PathBuf>,
 }
 impl Default for IC3Config {
     fn default() -> Self {
@@ -112,6 +112,7 @@ pub struct IC3 {
     dynamic: bool,
     ctp: bool,
     parent_lemma: bool,
+    inv_dump: Option<PathBuf>,
 }
 
 fn initial_model(solver: &DagCnfSolver, latch: &[Var]) -> Vec<bool> {
@@ -272,6 +273,7 @@ impl IC3 {
             dynamic: cfg.dynamic,
             ctp: cfg.ctp,
             parent_lemma: cfg.parent_lemma,
+            inv_dump: cfg.inv_dump,
         }
     }
 }

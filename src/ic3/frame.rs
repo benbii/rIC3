@@ -196,14 +196,11 @@ impl IC3 {
             return invariants;
         }
 
+        let Some(last) = self.frame.last() else {
+            return invariants;
+        };
         let iter_max = 5;
-        let mut cand: Vec<_> = self
-            .frame
-            .last()
-            .unwrap()
-            .iter()
-            .map(|(l, _)| l.as_litvec().clone())
-            .collect();
+        let mut cand: Vec<_> = last.iter().map(|(l, _)| l.as_litvec().clone()).collect();
         for k in 0..=iter_max {
             if k == iter_max {
                 return invariants;

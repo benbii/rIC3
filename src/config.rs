@@ -43,7 +43,7 @@ pub struct PreprocConfig {
     /// scorr time limit in seconds
     #[arg(long = "scorr-tl", default_value_t = 200)]
     pub scorr_tl: u64,
-    /// Preprocessed model file (loads on `check`; exports on `preprocess`)
+    /// Preprocessed model file (loads on solver commands; exports on `preprocess`)
     #[arg(long = "preproc-file")]
     pub preproc_file: Option<PathBuf>,
     /// when loading a preprocessed model, wait for the recorded preprocess time

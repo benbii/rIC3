@@ -9,12 +9,13 @@ use nix::{
     unistd::getpid,
 };
 use rIC3::{
-    Engine, McResult,
+    Engine, McResult, McWitness,
     aig::Aig,
     bmc::BMC,
     btor::Btor,
     config::{EngineConfig, PreprocConfig},
     frontend::{Frontend, aig::AigFrontend, btor::BtorFrontend},
+    hardtrace::{HardTraceConfig, hard_trace},
     ic3::IC3,
     kind::Kind,
     rlive::Rlive,
@@ -50,6 +51,15 @@ enum Commands {
     Preprocess {
         #[command(flatten)]
         pp: PreprocessCmd,
+    },
+    /// Generate a hard counterexample to induction for one BTOR property
+    HardTrace {
+        /// model file in BTOR/BTOR2 format
+        model: PathBuf,
+        #[command(flatten)]
+        pp: PreprocConfig,
+        #[command(flatten)]
+        cfg: HardTraceConfig,
     },
 }
 
@@ -97,6 +107,7 @@ fn main() -> ExitCode {
     match Commands::parse() {
         Commands::Check { chk, cfg, pp } => cmd_check(chk, cfg, pp),
         Commands::Preprocess { pp } => cmd_preproc(pp),
+        Commands::HardTrace { model, pp, cfg } => cmd_hard_trace(model, pp, cfg),
     }
 }
 
@@ -200,9 +211,44 @@ fn cmd_check(mut chk: CheckCmd, cfg: EngineConfig, pp: PreprocConfig) -> ExitCod
         }
         McResult::Unknown(_) => {
             println!("UNKNOWN{}", if chk.witness { "\n2" } else { "" });
+            std::io::stdout().flush().unwrap();
+            let _ = kill(getpid(), Signal::SIGTERM);
             30
         }
     })
+}
+
+fn cmd_hard_trace(mut model: PathBuf, pp: PreprocConfig, cfg: HardTraceConfig) -> ExitCode {
+    model = model.canonicalize().unwrap();
+    let mut fend = BtorFrontend::new(Btor::from_file(&model));
+    info!("the model to be checked: {}", model.display());
+    let ots = fend.ts();
+    let (ts, rst) = if let Some(ref path) = pp.preproc_file
+        && let Ok(file) = File::open(path)
+        && let mut file = BufReader::new(file)
+        && let Ok(ts) = bincode::deserialize_from::<_, Transys>(&mut file)
+        && let Ok(rst) = bincode::deserialize_from(&mut file)
+        && let Ok(sec) = bincode::deserialize_from(&mut file)
+    {
+        if pp.fake_preproc_wait {
+            std::thread::sleep(Duration::from_secs(sec));
+        }
+        info!("loaded transys has {}", ts.statistic());
+        (ts, rst)
+    } else {
+        warn!("hard trace is meant to load {}", ots.statistic());
+        Transys::preproc(ots.clone_deep(), &pp, Restore::new(&ots))
+    };
+    if let Some(witness) = hard_trace(cfg, ts, rst) {
+        println!(
+            "{}",
+            fend.unsafe_certificate(&model, McWitness::Bl(witness))
+        );
+        ExitCode::from(10)
+    } else {
+        println!("UNSAT");
+        ExitCode::from(20)
+    }
 }
 
 fn cmd_preproc(pp: PreprocessCmd) -> ExitCode {

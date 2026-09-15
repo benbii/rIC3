@@ -239,13 +239,21 @@ impl Restore {
 
     pub fn restore_eq_state(&self, s: &LitVec) -> LitVec {
         let mut res = s.clone();
-        for l in s.iter() {
+        // Var::CONST has value false but no SAT state entry. Seed its assignment,
+        // then walk newly restored aliases too: their representative may itself
+        // have been replaced in a later preprocessing pass.
+        res.push(Lit::new(Var::CONST, false));
+        let mut i = 0;
+        while i < res.len() {
+            let l = res[i];
             if let Some(eq) = self.eqmap.get(&l.var()) {
                 for &el in eq.iter() {
                     res.push(el.not_if(!l.polarity()));
                 }
             }
+            i += 1;
         }
+        res.retain(|l| !l.var().is_constant());
         res.sort();
         res.dedup();
         res

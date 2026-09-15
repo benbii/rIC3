@@ -17,6 +17,7 @@ pub mod cadical;
 pub mod config;
 pub mod frontend;
 pub mod gipsat;
+pub mod hardtrace;
 pub mod ic3;
 pub mod kind;
 pub mod kissat;

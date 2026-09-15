@@ -5,10 +5,13 @@ use crate::{
 };
 use log::{debug, info, trace};
 use logicrs::{Lit, LitOrdVec, LitVec};
-use std::time::Instant;
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    time::Instant,
+};
 
 impl Engine for IC3 {
-    /// The outer layer of IC3: block existing bads, find bads in current frame, extend the frame
     fn check(&mut self) -> McResult {
         if self.solvers.len() == 0 {
             info!("ic3 found a counterexample at depth 0");
@@ -251,5 +254,24 @@ impl Engine for IC3 {
             num_solve += s.num_solve;
         }
         info!("num_solve: {num_solve:#?}");
+
+        let Some(path) = &self.inv_dump else {
+            return;
+        };
+        let mut file = BufWriter::new(File::create(path).unwrap());
+        for cube in self.invariant() {
+            if cube.iter().any(|l| l.is_constant(false)) {
+                continue;
+            }
+            let cube: Vec<_> = cube.iter().filter(|l| !l.var().is_constant()).collect();
+            file.write_all(&u32::try_from(cube.len()).unwrap().to_le_bytes())
+                .unwrap();
+            for lit in cube {
+                let var = i32::try_from(lit.var().0).unwrap();
+                let lit = if lit.polarity() { var } else { -var };
+                file.write_all(&lit.to_le_bytes()).unwrap();
+            }
+        }
+        file.flush().unwrap();
     }
 }
