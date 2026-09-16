@@ -8,12 +8,13 @@ from datetime import datetime
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
-parser.add_argument("-i", "--inputdir", required=True)
+parser.add_argument("-i", "--inputdir", nargs="+", required=True, metavar="DIR")
 parser.add_argument("-w", "--workers", type=int, default=os.cpu_count() or 1)
 parser.add_argument("-m", "--mode", "--preset", dest="preset", required=True)
 parser.add_argument("-t", "--timeout", type=int, default=3600)
 parser.add_argument("-M", "--memory", type=int, default=6500000)
 parser.add_argument("-n", "--numa", type=int, default=0)
+parser.add_argument("-N", "--numa-start", type=int, default=0)
 parser.add_argument("-s", "--solver")
 parser.add_argument("-r", "--batchrunner")
 parser.add_argument("-o", "--out", "--basename", dest="log_basename")
@@ -25,7 +26,7 @@ args = parser.parse_args()
 
 script_dir = Path(__file__).absolute().parent
 batchrunner = Path(args.batchrunner).absolute() if args.batchrunner else script_dir / "batchrunner"
-inputdir = Path(args.inputdir)
+inputdirs = [Path(path) for path in args.inputdir]
 ymdHMS = datetime.now().strftime("%y%m%d%H%M%S")
 log_basename = Path(args.log_basename if args.log_basename else f"{ymdHMS}-{args.preset}").absolute()
 logsmall = Path(str(log_basename) + ".txt")
@@ -158,11 +159,12 @@ if args.preproc_file_fmt is not None:
          for inner in cfg]
 
 testcases = []
-for path in inputdir.rglob("*"):
-  if path.is_file() and path.suffix in (".aig", ".btor", ".aag", ".btor2"):
-    testcases.append(path.as_posix())
+for inputdir in inputdirs:
+  for path in inputdir.rglob("*"):
+    if path.is_file() and path.suffix in (".aig", ".btor", ".aag", ".btor2"):
+      testcases.append(path.as_posix())
 if len(testcases) == 0:
-  sys.exit(f"no .aig or .btor files found in {inputdir}")
+  sys.exit(f"no .aig or .btor files found in: {' '.join(map(str, inputdirs))}")
 print(f'found {len(testcases)} testcases')
 
 groups = [(testcase, group) for testcase in testcases for group in cfg]
@@ -190,6 +192,7 @@ if args.listen_addr is None:
       "-t", str(args.timeout),
       "-m", str(args.memory),
       "-n", str(args.numa),
+      "-N", str(args.numa_start),
       "-l", str(logsmall),
       "-L", str(loglarge),
       tmp.name,

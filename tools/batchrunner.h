@@ -60,6 +60,7 @@ extern size_t run_nr_worker;
 extern size_t run_timelim;
 extern size_t run_memlim_kb;
 extern size_t run_nr_numa;
+extern size_t run_numa_start;
 extern bool run_capture_output;
 
 void run_setup_handler(void);

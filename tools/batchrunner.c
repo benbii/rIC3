@@ -25,6 +25,7 @@ size_t run_nr_worker;
 size_t run_timelim;
 size_t run_memlim_kb;
 size_t run_nr_numa;
+size_t run_numa_start;
 bool run_capture_output;
 
 // 1MB bitmap with running child PGIDs set to 1; covers PIDs up to 8M.
@@ -242,6 +243,7 @@ void *run_runner(void *unused) {
 
   const size_t nr_worker = run_nr_worker;
   const size_t nr_numa = run_nr_numa;
+  const size_t numa_start = run_numa_start;
   assert(nr_worker > 0);
   struct RunInfo active[nr_worker];
   memset(active, 0, sizeof(active));
@@ -255,19 +257,21 @@ void *run_runner(void *unused) {
 
   if (nr_numa) {
     assert(numa_available() >= 0);
-    assert(nr_numa <= (size_t)numa_max_node() + 1);
+    size_t nr_node = (size_t)numa_max_node() + 1;
+    assert(numa_start < nr_node && nr_numa <= nr_node - numa_start);
     int nr_cpu = numa_num_configured_cpus();
     assert(nr_cpu > 0 && nr_cpu <= CPU_SETSIZE);
     size_t per_node = (nr_worker + nr_numa - 1) / nr_numa;
     size_t bubbles = per_node * nr_numa - nr_worker;
     for (size_t node = 0; node < nr_numa; ++node) {
+      size_t physical_node = numa_start + node;
       size_t node_bubbles = bubbles < per_node ? bubbles : per_node;
       numa_slot[node] = (long)(per_node - node_bubbles);
       bubbles -= node_bubbles;
       CPU_ZERO(&cpu_mask[node]);
       struct bitmask *mask = numa_allocate_cpumask();
       assert(mask);
-      assert(numa_node_to_cpus((int)node, mask) == 0);
+      assert(numa_node_to_cpus((int)physical_node, mask) == 0);
       for (int cpu = 0; cpu < nr_cpu; ++cpu)
         if (numa_bitmask_isbitset(mask, (unsigned)cpu))
           CPU_SET((size_t)cpu, &cpu_mask[node]);
@@ -275,7 +279,7 @@ void *run_runner(void *unused) {
       mem_mask[node] = numa_allocate_nodemask();
       assert(mem_mask[node]);
       numa_bitmask_clearall(mem_mask[node]);
-      numa_bitmask_setbit(mem_mask[node], (unsigned)node);
+      numa_bitmask_setbit(mem_mask[node], (unsigned)physical_node);
     }
     assert(bubbles == 0);
   }

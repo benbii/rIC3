@@ -16,6 +16,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Stop submitting new groups while already-running groups drain.
+static volatile sig_atomic_t sig_paused = 0;
+
 static int send_exact(int sock, const void *p, size_t left) {
   const char *c = p;
   while (left > 0) {
@@ -45,13 +48,14 @@ static char *load_checkpoint(FILE *small, size_t *size) {
 
 static pthread_t start_runner(size_t nr_worker, size_t timelim,
                               size_t memlim_kb, size_t nr_numa,
-                              bool capture_output) {
+                              size_t numa_start, bool capture_output) {
   assert(nr_worker > 0 && nr_worker <= INT_MAX);
   assert(2 * nr_worker + RUN_GROUP_MAX <= RUN_QUEUE_CAP);
   run_nr_worker = nr_worker;
   run_timelim = timelim;
   run_memlim_kb = memlim_kb;
   run_nr_numa = nr_numa;
+  run_numa_start = numa_start;
   run_capture_output = capture_output;
   atomic_init(&run_pending.head, 0);
   atomic_init(&run_pending.tail, 0);
@@ -109,10 +113,10 @@ static size_t drain_finished(FILE *small, FILE *large) {
   return count;
 }
 
-// -w WORKERS -t TIMELIM -m MEMLIM -n NR_NUMA
+// -w WORKERS -t TIMELIM -m MEMLIM -n NR_NUMA -N NUMA_START
 // -l SUCCINCT_LOG [-L VERBOSE_LOG] TASK_FILE
 static int run_local_main(int argc, const char *argv[]) {
-  size_t timelim = 3600, nr_numa = 0, memlim = 10 << 20;
+  size_t timelim = 3600, nr_numa = 0, numa_start = 0, memlim = 10 << 20;
   size_t nr_worker = 16;
   FILE *small = NULL, *large = NULL;
   for (int i = 1; i < argc - 1; i += 2) {
@@ -123,6 +127,8 @@ static int run_local_main(int argc, const char *argv[]) {
       timelim = (size_t)atol(argv[i + 1]);
     else if (strcmp(argv[i], "-n") == 0)
       nr_numa = (size_t)atol(argv[i + 1]);
+    else if (strcmp(argv[i], "-N") == 0)
+      numa_start = (size_t)atol(argv[i + 1]);
     else if (strcmp(argv[i], "-m") == 0)
       memlim = (size_t)atol(argv[i + 1]);
     else if (strcmp(argv[i], "-l") == 0) {
@@ -152,7 +158,7 @@ static int run_local_main(int argc, const char *argv[]) {
   size_t checkpoint_size;
   char *checkpoint = load_checkpoint(small, &checkpoint_size);
   pthread_t runner = start_runner(nr_worker, timelim, memlim, nr_numa,
-                                  large != NULL);
+                                  numa_start, large != NULL);
 
   const char *p = tasks, *task_end = tasks + st.st_size;
   size_t submitted = 0, completed = 0;
@@ -165,6 +171,7 @@ static int run_local_main(int argc, const char *argv[]) {
     const char *next = memmem(p, (size_t)(task_end - p), "\0\0", 3);
     assert(next);
     next += 3;
+    while (sig_paused) sleep(2);
     submitted += run_enqueue_group(p, (size_t)(next - p), checkpoint,
                                       checkpoint_size);
     p = next;
@@ -186,7 +193,7 @@ static int run_local_main(int argc, const char *argv[]) {
 }
 
 static int run_daemon_main(int argc, const char *argv[]) {
-  size_t timelim = 3600, nr_numa = 0, memlim = 10 << 20;
+  size_t timelim = 3600, nr_numa = 0, numa_start = 0, memlim = 10 << 20;
   size_t nr_worker = 16;
   uint64_t secret = 0x409f143dd97f62b7;
   const char *addr = "localhost", *port = "9559";
@@ -199,6 +206,8 @@ static int run_daemon_main(int argc, const char *argv[]) {
       timelim = (size_t)atol(argv[i + 1]);
     else if (strcmp(argv[i], "-n") == 0)
       nr_numa = (size_t)atol(argv[i + 1]);
+    else if (strcmp(argv[i], "-N") == 0)
+      numa_start = (size_t)atol(argv[i + 1]);
     else if (strcmp(argv[i], "-m") == 0)
       memlim = (size_t)atol(argv[i + 1]);
     else if (strcmp(argv[i], "-l") == 0) {
@@ -225,7 +234,7 @@ static int run_daemon_main(int argc, const char *argv[]) {
   char *checkpoint = load_checkpoint(small, &checkpoint_size);
   (void)checkpoint;  // Permanently owned by this daemon main loop.
   pthread_t runner = start_runner(nr_worker, timelim, memlim, nr_numa,
-                                  large != NULL);
+                                  numa_start, large != NULL);
   (void)runner;
 
   char *groupbuf = malloc(32768);
@@ -259,7 +268,7 @@ static int run_daemon_main(int argc, const char *argv[]) {
 
     size_t groupbuf_size = 0;
     size_t headroom = outstanding >= nr_worker ? 0 : nr_worker - outstanding;
-    int slot = (int)headroom;
+    int slot = sig_paused ? 0 : (int)headroom;
     if (send_exact(sock, &slot, sizeof(slot)) != 0)
       goto close_connection;
     bool paused = slot <= 0;
@@ -268,7 +277,7 @@ static int run_daemon_main(int argc, const char *argv[]) {
       size_t completed = drain_finished(small, large);
       assert(completed <= outstanding);
       outstanding -= completed;
-      if (outstanding >= nr_worker) {
+      if (outstanding >= nr_worker || sig_paused) {
         if (!paused) {
           slot = 0;
           if (send_exact(sock, &slot, sizeof(slot)) != 0)
@@ -302,7 +311,7 @@ static int run_daemon_main(int argc, const char *argv[]) {
         slot = (int)headroom;
         if (send_exact(sock, &slot, sizeof(slot)) != 0)
           goto close_connection;
-        paused = slot <= 0;
+        paused = slot <= 0 || sig_paused;
         if (paused) break;
       }
       if (paused) continue;
@@ -388,6 +397,8 @@ static int run_submit_main(int argc, const char *argv[]) {
 
   const char *group = tasks, *task_end = tasks + st.st_size;
   while (group < task_end) {
+    // Leave slot announcements queued in the sockets while dispatch is paused.
+    while (sig_paused) sleep(2);
     int ready = poll(pollfds, nr_client + 1, -1);
     if (ready < 0 && errno == EINTR) continue;
     assert(ready >= 0);
@@ -461,7 +472,14 @@ close_client:
   return 0;
 }
 
+static void pause_handler(int signal) {
+  sig_paused = signal == SIGTSTP;
+}
 int main(int argc, const char *argv[]) {
+  struct sigaction action = {.sa_handler = pause_handler};
+  assert(sigemptyset(&action.sa_mask) == 0);
+  assert(sigaction(SIGTSTP, &action, NULL) == 0);
+  assert(sigaction(SIGCONT, &action, NULL) == 0);
   const char *program = strrchr(argv[0], '/');
   program = program ? program + 1 : argv[0];
   if (strcmp(program, "run-local-rev") == 0)
