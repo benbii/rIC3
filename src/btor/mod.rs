@@ -15,6 +15,8 @@ pub struct Btor {
     pub next: HashMap<Term, Term>,
     pub bad: Vec<Term>,
     pub constraint: Vec<Term>,
+    pub symbols: HashMap<Term, Vec<String>>,
+    // pub prop_labels: Vec<String>,
 }
 
 impl Btor {

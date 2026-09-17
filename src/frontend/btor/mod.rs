@@ -1,15 +1,19 @@
 use super::Frontend;
 use crate::{
-    McProof, McWitness,
+    LboolVec, McProof, McWitness,
     btor::Btor,
-    fol::Sort,
+    fol::{self, BvTermValue, Sort, Term, TermValue},
     transys::{self as bl},
-    wltransys::{WlTransys, bitblast::BitblastMap, certify::WlRestore},
+    waveform::wlwitness_vcd,
+    wltransys::{
+        WlTransys,
+        bitblast::BitblastMap,
+        certify::{WlRestore, WlWitness},
+    },
 };
 use crate::{RseedMap as HashMap, RseedSet as HashSet};
 use log::{debug, error, warn};
-use logicrs::fol::{Term, TermValue};
-use std::{mem::take, path::Path, process::Command};
+use std::{io, io::Write, mem::take, path::Path, process::Command};
 
 /* impl WlTransys {
     fn from_btor(btor: &Btor) -> Self {
@@ -54,6 +58,7 @@ pub struct BtorFrontend {
     wts: Option<WlTransys>,
     rst: WlRestore,
     bbmap: Option<BitblastMap>,
+    no_next: HashSet<Term>,
 }
 
 impl BtorFrontend {
@@ -62,7 +67,24 @@ impl BtorFrontend {
             warn!("empty property in btor");
             owts.bad.push(Term::bool_const(false));
         }
-        let mut wts = owts.clone();
+        let no_next = owts
+            .latch
+            .iter()
+            .filter(|latch| !owts.next.contains_key(*latch))
+            .cloned()
+            .collect();
+        // Names belong to witness presentation. Do not retain every named
+        // combinational DAG through the transition system used by engines.
+        let mut wts = Btor {
+            input: owts.input.clone(),
+            latch: owts.latch.clone(),
+            init: owts.init.clone(),
+            next: owts.next.clone(),
+            bad: owts.bad.clone(),
+            constraint: owts.constraint.clone(),
+            symbols: Default::default(),
+            // prop_labels: Default::default(),
+        };
         let mut rst: WlRestore = None;
 
         for l in take(&mut wts.latch) {
@@ -91,12 +113,13 @@ impl BtorFrontend {
             wts: Some(wts),
             rst,
             bbmap: None,
+            no_next,
         }
     }
 }
 
-/* impl BtorFrontend {
-    pub fn deserialize_wl_unsafe_certificate(&self, content: String) -> WlWitness {
+impl BtorFrontend {
+    pub fn deserialize_wl_unsafe_certificate(&self, content: &str) -> WlWitness {
         let mut lines = content.lines();
         let first = lines.next().unwrap();
         assert_eq!(first, "sat");
@@ -155,7 +178,11 @@ impl BtorFrontend {
         }
         witness
     }
-} */
+
+    pub fn write_witness_vcd(&self, witness: WlWitness, out: impl Write) -> io::Result<()> {
+        wlwitness_vcd(witness, &self.owts.symbols, out)
+    }
+}
 
 impl Frontend for BtorFrontend {
     fn ts(&mut self) -> bl::Transys {
@@ -245,13 +272,6 @@ impl Frontend for BtorFrontend {
         for (id, l) in self.owts.latch.iter().enumerate() {
             idmap.insert(l.clone(), id);
         }
-        let no_next: HashSet<Term> = self
-            .owts
-            .latch
-            .iter()
-            .filter(|l| !self.owts.next.contains_key(*l))
-            .cloned()
-            .collect();
         let mut witness = match witness {
             McWitness::Bl(bl_witness) => self.bbmap.as_ref().unwrap().restore_witness(&bl_witness),
             McWitness::Wl(wl_witness) => wl_witness,
@@ -264,7 +284,7 @@ impl Frontend for BtorFrontend {
             }
             let input = take(&mut witness.input[i]);
             for lv in input {
-                if no_next.contains(lv.t()) {
+                if self.no_next.contains(lv.t()) {
                     witness.state[i].push(TermValue::from(lv));
                 } else {
                     witness.input[i].push(lv);

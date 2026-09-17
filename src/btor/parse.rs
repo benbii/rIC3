@@ -20,7 +20,7 @@ pub struct Parser {
     bad: Vec<Term>,
     constraint: Vec<Term>,
     symbols: HashMap<Term, Vec<String>>,
-    prop_labels: Vec<String>,
+    // prop_labels: Vec<String>,
 }
 
 impl Parser {
@@ -120,13 +120,12 @@ impl Parser {
                 }
                 "bad" => {
                     let b = self.get_node(parse_signed_id(&mut split));
-                    if let Some(symbol) = split.next()
-                        && !symbol.starts_with(';')
-                    {
+                    /* if let Some(symbol) = split.next() && !symbol.starts_with(';') {
                         self.prop_labels.push(symbol.to_string());
                     } else {
                         self.prop_labels.push(String::new());
-                    }
+                    } */
+                    let _ = split.next();
                     self.bad.push(b);
                 }
                 "constraint" => {
@@ -198,6 +197,8 @@ impl Parser {
             next: self.next,
             bad: self.bad,
             constraint: self.constraint,
+            symbols: self.symbols,
+            // prop_labels: self.prop_labels,
         }
     }
 

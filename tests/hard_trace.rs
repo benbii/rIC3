@@ -575,6 +575,24 @@ fn hard_trace_is_a_standalone_command_with_repeated_dump_inputs() {
     assert_eq!(output.status.code(), Some(10));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.starts_with("sat\nb0\n#0\n"), "{stdout}");
+
+    let witness = dir.path().join("hard-trace.wit");
+    let vcd = dir.path().join("hard-trace.vcd");
+    std::fs::write(&witness, stdout).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ric3"))
+        .arg("witness-vcd")
+        .args([&model, &witness, &vcd])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let vcd = std::fs::read_to_string(vcd).unwrap();
+    assert!(vcd.contains(" lo $end"));
+    assert!(vcd.contains(" hi $end"));
+    assert!(vcd.contains("#4"));
 }
 
 #[test]

@@ -23,6 +23,7 @@ pub mod kind;
 pub mod kissat;
 pub mod rlive;
 pub mod transys;
+pub mod waveform;
 pub mod wlbmc;
 pub mod wlkind;
 pub mod wltransys;

@@ -86,6 +86,8 @@ impl WlTransys {
             next,
             bad,
             constraint,
+            symbols: Default::default(),
+            // prop_labels: Default::default(),
         };
 
         // Step 2: encode the boolean only WlTransys to bit level Transys

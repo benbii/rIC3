@@ -20,20 +20,21 @@ impl Engine for IC3 {
         let start = Instant::now();
         let mut last_sec = 0;
         loop {
-            let now_sec = start.elapsed().as_secs();
-            if now_sec > self.time_limit {
-                return McResult::Unknown(self.level());
-            }
-            if now_sec - last_sec >= 10 {
-                info!("{}", self.frame.statistic(true));
-                last_sec = now_sec;
-            }
-
-            // block existing proof obligations
             let mut assump = LitVec::new();
             let mut mab_input = Default::default();
             let mut online_context = [0.0; _];
+
+            // block existing proof obligations
             while let Some(mut po) = self.obligations.pop(self.level()) {
+                let now_sec = start.elapsed().as_secs();
+                if now_sec > self.time_limit {
+                    return McResult::Unknown(self.level());
+                }
+                if now_sec - last_sec >= 10 {
+                    info!("{}", self.frame.statistic(true));
+                    last_sec = now_sec;
+                }
+
                 // intersects with init; failed if on frame 0
                 // cube_subsume_init only sees constant latch initializers. INN
                 // adds latches whose initial values are constrained by rel, so
@@ -46,7 +47,7 @@ impl Engine for IC3 {
                     if self.abs_cst || self.abs_trans {
                         self.obligations.add(po.clone());
                         if self.check_witness_by_bmc(po.depth) {
-                            info!("ic3 localabst cex verified at depth {}", po.depth);
+                            info!("localabst cex verified at depth {}", po.depth);
                             return McResult::Unsafe(po.depth);
                         }
                         self.obligations.clear();
@@ -157,7 +158,7 @@ impl Engine for IC3 {
                 let depth = self.level();
                 // Denser than BMC: every depth below 16, then geometrically sparser.
                 if depth ^ depth.wrapping_add(1) > depth >> 4 {
-                    info!("ic3 found no counterexample up to depth {depth}");
+                    info!("safe till depth {depth}");
                 }
                 let nl = self.solvers.len();
                 debug!("extending IC3 to level {nl}");

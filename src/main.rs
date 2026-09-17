@@ -61,6 +61,15 @@ enum Commands {
         #[command(flatten)]
         cfg: HardTraceConfig,
     },
+    /// Convert a BTOR witness (counterexample or hard trace) to VCD
+    WitnessVcd {
+        /// original model file in BTOR/BTOR2 format
+        model: PathBuf,
+        /// BTOR witness file
+        witness: PathBuf,
+        /// output VCD file
+        output: PathBuf,
+    },
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -108,6 +117,11 @@ fn main() -> ExitCode {
         Commands::Check { chk, cfg, pp } => cmd_check(chk, cfg, pp),
         Commands::Preprocess { pp } => cmd_preproc(pp),
         Commands::HardTrace { model, pp, cfg } => cmd_hard_trace(model, pp, cfg),
+        Commands::WitnessVcd {
+            model,
+            witness,
+            output,
+        } => cmd_witness_vcd(model, witness, output),
     }
 }
 
@@ -249,6 +263,20 @@ fn cmd_hard_trace(mut model: PathBuf, pp: PreprocConfig, cfg: HardTraceConfig) -
         println!("UNSAT");
         ExitCode::from(20)
     }
+}
+
+fn cmd_witness_vcd(mut model: PathBuf, witness: PathBuf, output: PathBuf) -> ExitCode {
+    model = model.canonicalize().unwrap();
+    assert!(
+        matches!(model.extension(), Some(ext) if (ext == "btor") | (ext == "btor2")),
+        "witness-vcd requires a BTOR/BTOR2 model",
+    );
+    let frontend = BtorFrontend::new(Btor::from_file(model));
+    let witness = fs::read_to_string(witness).unwrap();
+    let witness = frontend.deserialize_wl_unsafe_certificate(&witness);
+    let output = BufWriter::new(File::create(output).unwrap());
+    frontend.write_witness_vcd(witness, output).unwrap();
+    ExitCode::SUCCESS
 }
 
 fn cmd_preproc(pp: PreprocessCmd) -> ExitCode {
