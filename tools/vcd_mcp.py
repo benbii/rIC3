@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
+from pathlib import Path
 from typing import Dict, List, Sequence, Tuple, Union
 from mcp.server.fastmcp import FastMCP
 from vcdvcd import VCDVCD
@@ -102,6 +103,25 @@ def _sample_times(vcd_path: str) -> List[int]:
     return times
 
 
+def _trace_kind(vcd_path: str) -> str:
+    name = Path(vcd_path).name.lower()
+    if "cti" in name:
+        return "CTI"
+    if "cex" in name:
+        return "CEX"
+    return "formal trace"
+
+
+def _step_role(kind: str, step: int, num_steps: int) -> str:
+    if step == num_steps - 1:
+        return "assertion failure" if kind in ("CTI", "CEX") else "final step"
+    if kind == "CTI":
+        return "hard-trace prefix"
+    if kind == "CEX":
+        return "reachable prefix"
+    return "prefix"
+
+
 def _build_tv_index(tv: Sequence[Tuple[int, str]]) -> Tuple[List[int], List[str]]:
     times: List[int] = []
     values: List[str] = []
@@ -188,7 +208,90 @@ def _steps_json(
     return result
 
 
+def _trace_info(vcd_path: str) -> Dict[str, object]:
+    all_times = _extract_time_markers(vcd_path)
+    step_times = _sample_times(vcd_path)
+    kind = _trace_kind(vcd_path)
+    return {
+        "trace_kind": kind,
+        "logical_step_count": len(step_times),
+        "logical_steps": [
+            {
+                "step": step,
+                "timestamp": timestamp,
+                "role": _step_role(kind, step, len(step_times)),
+            }
+            for step, timestamp in enumerate(step_times)
+        ],
+        "terminal_timestamp": all_times[-1],
+        "signal_count": len(_load_vcd_signals(vcd_path)),
+        "x_semantics": (
+            "X means the lifted formal trace leaves that bit unconstrained; "
+            "it is not a simulated hardware unknown and must not be replaced by 0 "
+            "or by a previous step's value."
+        ),
+        "terminal_timestamp_semantics": (
+            "The final VCD timestamp closes the file and is not a logical trace step."
+        ),
+    }
+
+
+def _trace_table(vcd_path: str, signals: Sequence[str]) -> Dict[str, object]:
+    if len(signals) > 16:
+        raise ValueError("trace_table accepts at most 16 requested signals")
+    values = _steps_json(vcd_path, signals)
+    step_times = _sample_times(vcd_path)
+    kind = _trace_kind(vcd_path)
+    columns = list(values)
+
+    def cell(value: str) -> str:
+        return value.replace("|", "\\|")
+
+    header = ["step", "time", *columns]
+    lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(["---"] * len(header)) + " |",
+    ]
+    for step, timestamp in enumerate(step_times):
+        label = str(step)
+        if step == len(step_times) - 1 and kind in ("CTI", "CEX"):
+            label += " (failure)"
+        row = [label, str(timestamp)]
+        for name in columns:
+            signal_values = values[name]
+            if isinstance(signal_values, list):
+                row.append(cell(signal_values[step]))
+            else:
+                row.append(cell(signal_values))
+        lines.append("| " + " | ".join(row) + " |")
+
+    return {
+        "trace_kind": kind,
+        "logical_step_count": len(step_times),
+        "table": "\n".join(lines),
+        "notes": [
+            "The last displayed row is the assertion-failure step."
+            if kind in ("CTI", "CEX")
+            else "The last displayed row is the final logical step.",
+            "0b_ values contain unconstrained X/Z bits and are intentionally not converted to hex.",
+            "<SIGNAL NOT FOUND OR IRRELEVANT> is not a zero value.",
+        ],
+    }
+
+
 mcp = FastMCP("vcd-tools")
+
+
+@mcp.tool(
+    name="trace_info",
+    description=(
+        "Describe a CIll CEX/CTI VCD as logical model-checking steps. Excludes the "
+        "trailing VCD-only timestamp and explains the formal meaning of X. The "
+        "vcd_path must be an absolute path."
+    ),
+)
+def trace_info(vcd_path: str) -> Dict[str, object]:
+    return _trace_info(vcd_path)
 
 
 @mcp.tool(
@@ -207,10 +310,24 @@ def search_signals(vcd_path: str, pattern: str) -> List[str]:
 
 
 @mcp.tool(
+    name="trace_table",
+    description=(
+        "Display up to 16 selected CIll CEX/CTI signals in one compact Markdown "
+        "table with one row per logical step. Signal names may be exact or unique "
+        "hierarchical suffixes. Preserves partial values containing X instead of "
+        "guessing them. The vcd_path must be an absolute path."
+    ),
+)
+def trace_table(vcd_path: str, signals: List[str]) -> Dict[str, object]:
+    return _trace_table(vcd_path, signals)
+
+
+@mcp.tool(
     name="signal_values",
     description=(
         "Returns the values of selected signals as a JSON object. Keys are signal names, "
-        "and values are arrays representing the signal state at each step. "
+        "and values are arrays representing the signal state at each logical step. "
+        "X bits are unconstrained formal-trace bits, not simulated hardware unknowns. "
         "The vcd_path must be an absolute path."
     ),
 )

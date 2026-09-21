@@ -141,9 +141,9 @@ pub fn wlwitness_vcd(
             }
         }
         for (term, ids) in term_ids.iter() {
-            if let Some(val) = frame_values.get(term) {
+            let vcd_val: Vec<Value> = if let Some(val) = frame_values.get(term) {
                 let len = val.len();
-                let vcd_val: Vec<Value> = (0..len)
+                (0..len)
                     .rev()
                     .map(|i| {
                         let is_valid = val.mask().get(i);
@@ -156,14 +156,47 @@ pub fn wlwitness_vcd(
                             Value::V0
                         }
                     })
-                    .collect();
-                for id in ids {
-                    writer.change_vector(*id, vcd_val.clone())?;
-                }
+                    .collect()
+            } else {
+                // A lifted formal witness may omit a term in one frame even if
+                // it was present in another. VCD normally carries the previous
+                // value forward, which would turn an unconstrained value into
+                // a false known value. Explicit X preserves witness semantics.
+                vec![Value::X; term.sort().bv()]
+            };
+            for id in ids {
+                writer.change_vector(*id, vcd_val.clone())?;
             }
         }
     }
     writer.timestamp(wit.len() as u64)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use logicrs::{
+        LboolVec,
+        fol::{BvTermValue, Sort},
+    };
+
+    #[test]
+    fn omitted_later_value_becomes_x_instead_of_holding() {
+        let term = Term::new_var(Sort::Bv(1));
+        let mut witness = WlWitness::new();
+        witness.resize(2);
+        witness.input[0].push(BvTermValue::new(term.clone(), LboolVec::from("1")));
+
+        let mut symbols = GHashMap::default();
+        symbols.insert(term, vec!["signal".to_string()]);
+        let mut output = Vec::new();
+        wlwitness_vcd(&witness, &symbols, &mut output, "").unwrap();
+        let output = String::from_utf8(output).unwrap();
+
+        let frame_one = output.split("#1\n").nth(1).unwrap();
+        let frame_one = frame_one.split("#2\n").next().unwrap();
+        assert!(frame_one.lines().any(|line| line.starts_with("bx ")));
+    }
 }
