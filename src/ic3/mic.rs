@@ -6,23 +6,18 @@ use rand::{RngExt, seq::SliceRandom};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct DropVarParameter {
-    pub(super) limit: usize,
+    limit: usize,
     max: usize,
-    level: usize,
 }
 
 impl DropVarParameter {
     #[inline]
-    pub fn new(limit: usize, max: usize, level: usize) -> Self {
-        Self { limit, max, level }
+    pub const fn new(limit: usize, max: usize) -> Self {
+        Self { limit, max }
     }
 
-    fn sub_level(self) -> Self {
-        Self {
-            limit: self.limit,
-            max: self.max,
-            level: self.level - 1,
-        }
+    fn is_ctg(self) -> bool {
+        self.limit != 0 || self.max != 0
     }
 }
 
@@ -41,14 +36,14 @@ impl IC3 {
         frame: usize,
         lemma: LitVec,
         constraint: &mut LitVec,
-        parameter: DropVarParameter,
+        limit: usize,
     ) -> bool {
-        let mut limit = parameter.limit;
+        let mut limit = limit;
         // if constraint is empty, the entire transys is unsat.
         // making constraint = [!act] will naturally trigger the unsat flow
         constraint.sort();
         constraint.push(Lit::default());
-        self.trivial_block_rec(frame, lemma, constraint, &mut limit, parameter)
+        self.trivial_block_rec(frame, lemma, constraint, &mut limit)
     }
 
     fn trivial_block_rec(
@@ -57,7 +52,6 @@ impl IC3 {
         lemma: LitVec,
         constraint: &[Lit],
         limit: &mut usize,
-        parameter: DropVarParameter,
     ) -> bool {
         if frame == 0 {
             return false;
@@ -102,7 +96,12 @@ impl IC3 {
             let core = core.then(|| inductive_core(slv, &self.ts, &ordcube).unwrap());
 
             if let Some(mut mic) = core {
-                mic = self.mic(frame, mic, &mut local_constraint, parameter);
+                mic = self.mic(
+                    frame,
+                    mic,
+                    &mut local_constraint,
+                    DropVarParameter::default(),
+                );
                 let (frame, mic) = self.push_lemma(frame, mic);
                 self.add_lemma(frame - 1, mic, false, None);
                 return true;
@@ -111,7 +110,7 @@ impl IC3 {
                 return false;
             }
             let model = self.get_pred(frame, &assump[1..], false).0;
-            if !self.trivial_block_rec(frame - 1, model, constraint, limit, parameter) {
+            if !self.trivial_block_rec(frame - 1, model, constraint, limit) {
                 return false;
             }
         }
@@ -279,7 +278,7 @@ impl IC3 {
             if ctg < parameter.max
                 && frame > 1
                 && !self.ts.cube_subsume_init(&model)
-                && self.trivial_block(frame - 1, model, &mut full.clone(), parameter.sub_level())
+                && self.trivial_block(frame - 1, model, &mut full.clone(), parameter.limit)
             {
                 ctg += 1;
                 continue;
@@ -304,7 +303,8 @@ impl IC3 {
         constraint: &mut LitVec,
         parameter: DropVarParameter,
     ) -> LitVec {
-        if parameter.level == 0 {
+        let ctg = parameter.is_ctg();
+        if !ctg {
             self.solvers[frame - 1].set_domain(
                 self.ts
                     .lits_next(&cube)
@@ -335,10 +335,10 @@ impl IC3 {
             }
             let mut removed_cube = cube.clone();
             removed_cube.remove(i);
-            let mic = if parameter.level == 0 {
-                self.down(frame, &removed_cube, &keep, &cube, constraint, &mut cex)
-            } else {
+            let mic = if ctg {
                 self.ctg_down(frame, &removed_cube, &keep, &cube, parameter)
+            } else {
+                self.down(frame, &removed_cube, &keep, &cube, constraint, &mut cex)
             };
             if let Some(mut new_cube) = mic {
                 new_cube = cube
@@ -354,7 +354,7 @@ impl IC3 {
                     debug_assert!(!cube[..=i].contains(&new_cube[new_i]));
                 }
                 (cube, i) = (new_cube, new_i);
-                if parameter.level == 0 {
+                if !ctg {
                     self.solvers[frame - 1].unset_domain();
                     self.solvers[frame - 1].set_domain(
                         self.ts
@@ -370,7 +370,7 @@ impl IC3 {
                 i += 1;
             }
         }
-        if parameter.level == 0 {
+        if !ctg {
             self.solvers[frame - 1].unset_domain();
         }
         self.activity.bump_cube_activity(&cube);

@@ -11,12 +11,12 @@ const BALANCED_ARM: usize = 0;
 const AGGRESSIVE_ARM: usize = 1;
 const CONSERVATIVE_ARM: usize = 2;
 const NUM_DYNAMIC_ARMS: usize = 3;
-/// Static arms: fixed (limit, max, level) configurations of DropVarParameter.
-const FIXED_ARM_CONFIGS: [(usize, usize, usize); 4] = [
-    (0, 0, 0), // basic: no CTG
-    (1, 3, 1), // conservative CTG
-    (2, 5, 1), // balanced CTG
-    (8, 4, 1), // aggressive deep CTG
+/// Static arms: fixed (limit, max) configurations of DropVarParameter.
+const FIXED_ARM_CONFIGS: [DropVarParameter; 4] = [
+    DropVarParameter::new(0, 0), // basic: no CTG
+    DropVarParameter::new(1, 3), // conservative CTG
+    DropVarParameter::new(2, 5), // balanced CTG
+    DropVarParameter::new(8, 4), // aggressive deep CTG
 ];
 const NUM_ARMS: usize = NUM_DYNAMIC_ARMS + FIXED_ARM_CONFIGS.len();
 
@@ -45,25 +45,25 @@ pub(crate) fn balanced_params(po: &Po, x: f64) -> DropVarParameter {
     match act {
         40.0.. => {
             let limit = ((act - 40.0).powf(x) * 2.0 + 5.0).round() as usize;
-            DropVarParameter::new(limit, 5, 1)
+            DropVarParameter::new(limit, 5)
         }
-        ..10.0 => DropVarParameter::new(0, 0, 0),
-        _ => DropVarParameter::new(1, (act - 10.0) as usize / 10 + 2, 1),
+        ..10.0 => DropVarParameter::default(),
+        _ => DropVarParameter::new(1, (act - 10.0) as usize / 10 + 2),
     }
 }
 
 /// Aggressive dynamic arm: lower thresholds, stronger generalization effort.
 fn aggressive_params(po: &Po) -> DropVarParameter {
     let Some(act) = branch_act(po) else {
-        return DropVarParameter::new(1, 1, 1);
+        return DropVarParameter::new(1, 1);
     };
     match act {
         25.0.. => {
             let limit = ((act - 25.0).powf(0.3) * 2.5 + 6.0).round() as usize;
-            DropVarParameter::new(limit, 6, 1)
+            DropVarParameter::new(limit, 6)
         }
-        ..5.0 => DropVarParameter::new(1, 1, 1),
-        _ => DropVarParameter::new(2, (act - 5.0) as usize / 8 + 3, 1),
+        ..5.0 => DropVarParameter::new(1, 1),
+        _ => DropVarParameter::new(2, (act - 5.0) as usize / 8 + 3),
     }
 }
 
@@ -75,10 +75,9 @@ fn conservative_params(po: &Po) -> DropVarParameter {
     match act {
         50.0.. => {
             let limit = (((act - 50.0).powf(0.3) * 1.5 + 4.0).round() as usize).min(6);
-            DropVarParameter::new(limit, 3, 1)
+            DropVarParameter::new(limit, 3)
         }
-        ..15.0 => DropVarParameter::new(0, 0, 0),
-        _ => DropVarParameter::new(1, ((act - 15.0) as usize / 12 + 1).min(3), 0),
+        _ => DropVarParameter::default(),
     }
 }
 
@@ -155,10 +154,7 @@ impl CtgMab {
             BALANCED_ARM => balanced_params(po, 0.3),
             AGGRESSIVE_ARM => aggressive_params(po),
             CONSERVATIVE_ARM => conservative_params(po),
-            _ => {
-                let (limit, max, level) = FIXED_ARM_CONFIGS[best_arm - NUM_DYNAMIC_ARMS];
-                DropVarParameter::new(limit, max, level)
-            }
+            _ => FIXED_ARM_CONFIGS[best_arm - NUM_DYNAMIC_ARMS],
         };
         trace!("MAB chose arm {best_arm}: {p:?}");
         (p, best_arm)

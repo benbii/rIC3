@@ -47,10 +47,10 @@ impl OnlineCtg {
             action
         };
         let parameter = match action {
-            0 => DropVarParameter::new(0, 0, 0),
-            1 => DropVarParameter::new(1, 3, 1),
-            2 => DropVarParameter::new(2, 5, 1),
-            3 => DropVarParameter::new(8, 4, 1),
+            0 => DropVarParameter::default(),
+            1 => DropVarParameter::new(1, 3),
+            2 => DropVarParameter::new(2, 5),
+            3 => DropVarParameter::new(8, 4),
             _ => unreachable!(),
         };
         (parameter, action)

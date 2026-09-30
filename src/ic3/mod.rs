@@ -262,7 +262,7 @@ impl IC3 {
             rng,
             time_limit: cfg.time_limit,
             default_mic: if cfg.ctg {
-                mic::DropVarParameter::new(cfg.ctg_limit, cfg.ctg_max, 1)
+                mic::DropVarParameter::new(cfg.ctg_limit, cfg.ctg_max)
             } else {
                 Default::default()
             },

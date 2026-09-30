@@ -171,10 +171,10 @@ ric3 check model.btor ic3 --ctg-max 5 --ctg-limit 15 --no-drop-po # aggressive
 CTG is used inside MIC, not as a separate outer loop. When MIC tries to drop a literal from a blocked cube, the resulting smaller cube may fail the relative-induction query. The SAT model for that failure is a counterexample to the proposed generalization. If that counterexample is itself blockable at a lower frame, the literal drop can still be accepted after recursively blocking the CTG.  
 Implementation details:
 
-- MIC is represented by `DropVarParameter { limit, max, level }`.
-- Default CTG maps to `DropVarParameter::new(ctg_limit, ctg_max, 1)`.
-- `level == 0` uses plain `down`: test the dropped cube directly, shrink by the SAT model/core, and remember failed counterexamples.
-- `level > 0` uses `ctg_down`: if a dropped cube is not blocked, get the predecessor/model and try `trivial_block(frame - 1, model, ..., parameter.sub_level())`.
+- MIC is represented by `DropVarParameter { limit, max }`.
+- Default CTG maps to `DropVarParameter::new(ctg_limit, ctg_max)`.
+- `(limit, max) == (0, 0)` uses plain `down`: test the dropped cube directly, shrink by the SAT model/core, and remember failed counterexamples.
+- Any nonzero parameter uses `ctg_down`: if a dropped cube is not blocked, get the predecessor/model and try `trivial_block(frame - 1, model, ..., limit)`. Lemmas learned by this recursive blocker use plain `down`.
 - `ctg-max` limits consecutive CTG recursive attempts before accepting the current SAT model as evidence for keeping literals.
 - `ctg-limit` is the budget passed to recursive `trivial_block_rec`.
 
