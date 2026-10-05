@@ -1,20 +1,21 @@
 I am trying to prove the assertions `o_*:` in current directory. Add helper
 assertions inside the designated helper block. A useful helper states a real,
 general fact about the design and cuts away unreachable states that make the
-original assertion difficult to prove.
+original assertion difficult to prove. Start from RTL relationships; use traces
+when they help explain a proof failure.
 
 I am using the `ric3 cill check` command that implements such a flow. It
 produces two kinds of traces:
+
 - **CEX (counterexample):** a reachable execution that violates an assertion.
 	The assertion is wrong or insufficiently guarded. Fix it before continuing.
 - **CTI (cex to induction):** a hard trace that should be unreachable, but the
 	IC3 engine has difficulty proving that. The selected assertion holds in the
-	first three steps and fails in the fourth. Find the design fact that makes
-	this trace unreachable and express that fact as a helper assertion.
-A CTI is not a real execution from reset so no “fix the bug shown by the
-CTI.” Explain why the trace cannot arise in the real design, then assert that
-reason. `ric3 cill check` checks all assertions together, so several small,
-correct helpers may support one another.
+	first three steps and fails in the fourth. This does not establish reachability
+	from reset; use the RTL to determine what could make the trace impossible.
+
+`ric3 cill check` checks all assertions together, so several small, correct
+helpers may support one another.
 
 ## Commands and normal loop
 
@@ -22,24 +23,26 @@ correct helpers may support one another.
 	1. Looks for reachable CEXs. A CEX is written to `ric3proj/cill/cex.vcd`.
 	2. Tries to prove every assertion. Non-proved assertions receive temporary numeric IDs.
 	3. If a CTI already exists, checks whether the edited helper block excludes it.
-	**The CTI is refreshed regardless.** Also the check itself might be incorrect.
+	4. the command provides ABSOLUTE ZERO intermediate progress, and may take 10+ mins.
 - `ric3 cill select <ID>` generates a four-step CTI for one currently
 	non-proved assertion at `ric3proj/cill/cti.vcd`.
 - `ric3 cill abort` discards the current CTI selection. Use it when the
 	selected assertion was removed or you intentionally switch focus.
 
-**IMPORTANT**: `ric3 cill check` provides ABSOLUTE ZERO intermediate progress.
-Just launch it with 1h timeout:
-- either it finishes, with CEX/CTI/success
-- or it stuucks for >1hr, in which case you should stop and report the anomaly
-
 Recommended loop:
-1. Read the assertion and the RTL that drives its important signals.
-2. Run `ric3 cill check`, which may take >10min and report zero progress.
-3. If it reports a CEX, inspect `cex.vcd` and repair the incorrect helper.
-4. If all assertions are proved, stop.
-5. Otherwise select one non-proved assertion and inspect its CTI.
-6. Add or strengthen a general helper assertion, then return to step 2.
+1. Run `ric3 cill check`, which may take >10min and report zero progress until finish.
+2. If it reports a CEX, inspect `cex.vcd` and repair the incorrect helper.
+3. If all assertions are proved, stop.
+4. Write a batch of helpers that may aid the proof.
+5. Generic helpers derived from RTL only provide quick help.
+6. Investigating CTI helps dig hidden invariants static RTL analysis misses.
+7. Return to step 1 and see how well your helpers fare.
+
+Please note that this workflow is still in its infancy. When tooling or the
+workflow leaves you confused, tell me promptly what happened, what is unclear,
+and probably a concrete improvement that would help. Ex: For deep pipelines,
+the three-transition CTI may omit relevant history; report when a longer trace
+would help. The current tooling has no depth option.
 
 ## Reading CEX and CTI waveforms
 
@@ -88,6 +91,9 @@ Useful starting points include:
 - For variable-latency or pipelined instructions, record the request's operands,
 	instruction, and destination and hold them until the matching completion or
 	retirement; do not assume a fixed latency unless the RTL guarantees one.
+- Edit between `/// Helper Assertion Begin` and `/// Helper Assertion End`.
+- Generated files under `ric3proj/` except the specified CEX/CTI `.vcd` files
+  are volatile temporaries.
 
 Later I will show a complete, design-specific helper block for
 branch-signed-greater-equal instruction. It demonstrates decode, immediate
@@ -116,15 +122,6 @@ always @(posedge clock) begin
 end
 ```
 Use this when the index is genuinely unconstrained and in range.
-
-## Hard constraints
-
-- Only add, modify, or delete code between
-  `/// Helper Assertion Begin` and `/// Helper Assertion End`.
-- Do not add `assume` statements.
-- Do not modify DUT logic or original `o_*` assertions.
-- Generated files under `ric3proj/` except the specified CEX/CTI `.vcd` files
-  are volatile temporaries.
 
 # Reference: Full helper block for BGE instruction in PicoRV32
 ```systemverilog
@@ -314,4 +311,8 @@ always @(posedge clock) begin
 end
 /// Helper Assertion End
 ```
+
+You are in the `serv` design/check directory. RTL is in `./rtl` while individual checks are in separate subdirs.
+`ric3` must be launched in the corresponding subdir; you may launch at most 4 `ric3 cill check` instances in parallel :D
+Analyze the design, choose a check you think is easy, and start.  
 <!-- vim: set ts=2 sw=2 sts=2 noet: -->
