@@ -64,15 +64,15 @@ impl Rlive {
         shoal.retain(|s| s.iter().all(|l| l.var() != self.base_var));
         let ors: Vec<_> = shoal
             .iter()
-            .map(|s| self.rts.rel.new_and(s.clone()))
+            .map(|s| self.rts.rel_mut().new_and(s.clone()))
             .collect();
-        let c = self.rts.rel.new_or(ors);
+        let c = self.rts.rel_mut().new_or(ors);
         self.rts.constraint.push(c);
         let ors: Vec<_> = shoal
             .iter()
-            .map(|s| self.ts.rel.new_and(s.clone()))
+            .map(|s| self.ts.rel_mut().new_and(s.clone()))
             .collect();
-        let c = self.ts.rel.new_or(ors);
+        let c = self.ts.rel_mut().new_or(ors);
         self.ts.constraint.push(c);
         self.shoals.extend(shoal);
     }
@@ -145,9 +145,10 @@ impl Rlive {
         rts.init.clear();
         rts.add_init(base_var, Lit::constant(false));
         rts.bad = take(&mut rts.justice);
-        let bvc = rts.rel.new_imply(!base_var.lit(), rts.bad[0]);
+        let bad = rts.bad[0];
+        let bvc = rts.rel_mut().new_imply(!base_var.lit(), bad);
         rts.constraint.push(bvc);
-        rts.bad = LitVec::from(rts.rel.new_and([rts.bad[0], base_var.lit()]));
+        rts.bad = LitVec::from(rts.rel_mut().new_and([bad, base_var.lit()]));
         let rcfg =
             EngineConfig::parse_from("ic3 --no-pred-prop --full-bad --no-preproc".split(' '));
         let rcfg = rcfg.into_ic3().unwrap();

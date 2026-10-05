@@ -7,6 +7,7 @@ use rIC3::{
         unroll::TransysUnroll,
     },
 };
+use std::sync::Arc;
 
 pub struct CIllKind {
     prop: usize,
@@ -14,7 +15,7 @@ pub struct CIllKind {
     solver: Box<dyn Satif>,
     slv_trans_k: usize,
     slv_bad_k: usize,
-    local_cst: LitVvec,
+    local_cst: Arc<LitVvec>,
     wit_assume: Option<BlWitness>,
     ots: Transys,
     rst: Restore,
@@ -24,7 +25,7 @@ impl CIllKind {
     pub fn new(
         prop: usize,
         ts: Transys,
-        local_cst: LitVvec,
+        local_cst: Arc<LitVvec>,
         wit_assume: Option<BlWitness>,
     ) -> Self {
         let ots = ts.clone();
@@ -104,16 +105,17 @@ impl Engine for CIllKind {
         let eqi = self.rst.eq_invariant();
         let mut certifaiger_dnf = vec![];
         for cube in eqi {
-            certifaiger_dnf.push(ts.rel.new_and(cube));
+            certifaiger_dnf.push(ts.rel_mut().new_and(cube));
         }
         for lc in self.local_cst.iter() {
-            certifaiger_dnf.push(ts.rel.new_and(lc));
+            certifaiger_dnf.push(ts.rel_mut().new_and(lc));
         }
-        certifaiger_dnf.extend(ts.bad);
-        let invariants = ts.rel.new_or(certifaiger_dnf);
+        certifaiger_dnf.extend(std::mem::take(&mut ts.bad));
+        let invariants = ts.rel_mut().new_or(certifaiger_dnf);
         ts.bad = LitVec::from(invariants);
         if !ts.constraint.is_empty() {
-            ts.constraint = LitVec::from([ts.rel.new_and(ts.constraint)]);
+            let constraint = std::mem::take(&mut ts.constraint);
+            ts.constraint = LitVec::from([ts.rel_mut().new_and(constraint)]);
         }
         let mut proof = ts.clone();
         let ni = proof.input.len();
@@ -135,7 +137,7 @@ impl Engine for CIllKind {
             for v in VarRange::new_inclusive(Var(1), ts.max_var()) {
                 let rel: Vec<LitVec> = ts.rel[v].iter().map(|cls| cls.map(lmap)).collect();
                 let mv = map(v);
-                proof.rel.add_rel(mv, &rel);
+                proof.rel_mut().add_rel(mv, &rel);
             }
             for &i in ts.input.iter() {
                 inputs.push(map(i));
@@ -155,7 +157,7 @@ impl Engine for CIllKind {
         }
         if !constrains.is_empty() {
             for i in 0..k {
-                bads[i] = proof.rel.new_or([bads[i], !constrains[i]]);
+                bads[i] = proof.rel_mut().new_or([bads[i], !constrains[i]]);
             }
         }
         let sum = inputs.len() + latchs.len();
@@ -180,14 +182,14 @@ impl Engine for CIllKind {
         }
         for i in 0..k {
             let al = aux_latchs[i];
-            let p = proof.rel.new_imply(al, !bads[i]);
+            let p = proof.rel_mut().new_imply(al, !bads[i]);
             bads[i] = !p;
         }
 
         for i in 1..k {
             let al = aux_latchs[i];
             let al_next = aux_latchs[i - 1];
-            let p = proof.rel.new_imply(al, al_next);
+            let p = proof.rel_mut().new_imply(al, al_next);
             bads.push(!p);
             let mut eqs = Vec::new();
             let mut init = Vec::new();
@@ -199,21 +201,24 @@ impl Engine for CIllKind {
                 }
                 eqs.push(
                     proof
-                        .rel
+                        .rel_mut()
                         .new_xnor(next[&latchs[j + i * nl]], latchs[j + (i - 1) * nl].lit()),
                 );
             }
-            let p = proof.rel.new_and(eqs);
-            let p = proof.rel.new_imply(al, p);
+            let p = proof.rel_mut().new_and(eqs);
+            let p = proof.rel_mut().new_imply(al, p);
             bads.push(!p);
-            let init: Vec<_> = init.into_iter().map(|cls| proof.rel.new_or(cls)).collect();
-            let init = proof.rel.new_and(init);
-            let p = proof.rel.new_and([!al, al_next]);
-            let p = proof.rel.new_imply(p, init);
+            let init: Vec<_> = init
+                .into_iter()
+                .map(|cls| proof.rel_mut().new_or(cls))
+                .collect();
+            let init = proof.rel_mut().new_and(init);
+            let p = proof.rel_mut().new_and([!al, al_next]);
+            let p = proof.rel_mut().new_imply(p, init);
             bads.push(!p);
         }
         bads.push(!aux_latchs[0]);
-        proof.bad = LitVec::from(proof.rel.new_or(bads));
+        proof.bad = LitVec::from(proof.rel_mut().new_or(bads));
         assert!(proof.input.len() + proof.latch.len() == sum + k);
         McProof::Bl(BlProof { proof })
     }
@@ -231,5 +236,38 @@ impl Engine for CIllKind {
         wit.lift(&self.uts, Some(f));
         wit = self.rst.restore_witness(&wit);
         McWitness::Bl(wit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn induction_trace_and_shared_imported_invariants() {
+        let mut ts = Transys::new();
+        let mut latch = Vec::new();
+        for _ in 0..4 {
+            let var = ts.new_var();
+            let next = latch.last().copied().unwrap_or(Lit::constant(false));
+            ts.add_latch(var, Some(Lit::constant(false)), next);
+            latch.push(var.lit());
+        }
+        ts.bad.push(latch[3]);
+        let relation = Arc::clone(&ts.rel);
+
+        let mut kind = CIllKind::new(0, ts.clone(), Arc::new(LitVvec::new()), None);
+        assert!(Arc::ptr_eq(&relation, &kind.uts.ts.rel));
+        assert!(matches!(kind.check(), McResult::Unknown(Some(3))));
+        let witness = kind.witness().into_bl().unwrap();
+        assert_eq!(witness.len(), 4);
+
+        let invariants = Arc::new(LitVvec::from_iter([LitVec::from(latch[0])]));
+        let weak = Arc::downgrade(&invariants);
+        let mut blocked = CIllKind::new(0, ts, Arc::clone(&invariants), None);
+        assert!(Arc::ptr_eq(&invariants, &blocked.local_cst));
+        assert!(blocked.check().is_safe());
+        drop((blocked, invariants));
+        assert!(weak.upgrade().is_none());
     }
 }

@@ -25,6 +25,7 @@ use rand::{SeedableRng, rngs::StdRng};
 use simplify::Simplify;
 pub use statistic::SolverStatistic;
 use std::iter::empty;
+use std::sync::Arc;
 use std::time::Instant;
 pub use ts::*;
 use vsids::Vsids;
@@ -49,7 +50,7 @@ pub struct DagCnfSolver {
     temporary_domain: bool,
     prepared_vsids: bool,
     constrain_act: Var,
-    dc: DagCnf,
+    dc: Arc<DagCnf>,
     trivial_unsat: bool,
     mark: LitSet,
     rng: StdRng,
@@ -73,10 +74,10 @@ impl Default for Config {
 }
 
 impl DagCnfSolver {
-    pub fn new(dc: &DagCnf) -> Self {
+    pub fn new(dc: &Arc<DagCnf>) -> Self {
         let constrain_act = Var::CONST;
         let mut solver = Self {
-            dc: dc.clone(),
+            dc: Arc::clone(dc),
             cdb: Default::default(),
             watchers: Default::default(),
             value: VarAssign::new_with(constrain_act),
@@ -423,5 +424,35 @@ impl Satif for DagCnfSolver {
     #[inline]
     fn flip_to_none(&mut self, var: Var) -> bool {
         self.flip_to_none_inner(var)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solvers_share_relation_but_keep_private_clauses() {
+        let mut dc = DagCnf::new();
+        let a = dc.new_var().lit();
+        let b = dc.new_var().lit();
+        let both = dc.new_and([a, b]);
+        let dc = Arc::new(dc);
+        let weak = Arc::downgrade(&dc);
+        let mut first = DagCnfSolver::new(&dc);
+        let mut second = first.clone();
+        let third = DagCnfSolver::new(&dc);
+        assert!(Arc::ptr_eq(&dc, &first.dc));
+        assert!(Arc::ptr_eq(&first.dc, &second.dc));
+        assert!(Arc::ptr_eq(&second.dc, &third.dc));
+
+        first.add_clause(&[a]);
+        assert!(!first.solve(&[!a]));
+        assert!(second.solve(&[!a, !both]));
+        assert!(!second.solve(&[!a, both]));
+        assert!(second.solve(&[a, b, both]));
+
+        drop((first, second, third, dc));
+        assert!(weak.upgrade().is_none());
     }
 }

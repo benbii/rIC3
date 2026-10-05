@@ -332,7 +332,8 @@ impl Restore {
         res.merge(&proof, |v| self.bvmap.get(&v).copied());
         let eqi = self.eq_invariant();
         for cube in eqi {
-            res.bad.push(res.rel.new_and(cube));
+            let bad = res.rel_mut().new_and(cube);
+            res.bad.push(bad);
         }
         BlProof { proof: res }
     }

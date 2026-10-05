@@ -115,7 +115,7 @@ impl FrTs {
                         }
                         simp.const_simplify();
                         simp.bve_simplify();
-                        self.ts.rel = simp.finalize();
+                        self.ts.rel = simp.finalize().into();
                         self.solver = DagCnfSolver::new(&self.ts.rel);
                         info!("frts ts simplified to: {}", self.ts.statistic());
                     }

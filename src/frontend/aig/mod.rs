@@ -91,7 +91,7 @@ impl Transys {
             bad,
             constraint,
             justice,
-            rel,
+            rel: rel.into(),
         }
     }
 }

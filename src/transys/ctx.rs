@@ -1,5 +1,6 @@
 use super::{Transys, TransysIf};
 use logicrs::{DagCnf, Lit, LitMap, LitVec, LitVvec, Var, VarMap};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct TransysCtx {
@@ -9,7 +10,7 @@ pub struct TransysCtx {
     pub init_map: VarMap<Option<Lit>>,
     pub bad: LitVec,
     pub constraint: LitVec,
-    pub rel: DagCnf,
+    pub rel: Arc<DagCnf>,
     is_latch: VarMap<bool>,
     next_map: LitMap<Lit>,
     pub max_latch: Var,
@@ -23,7 +24,7 @@ impl TransysIf for TransysCtx {
 
     #[inline]
     fn new_var(&mut self) -> Var {
-        let max_var = self.rel.new_var();
+        let max_var = Arc::make_mut(&mut self.rel).new_var();
         self.init_map.reserve(max_var);
         self.next_map.reserve(max_var);
         self.is_latch.reserve(max_var);

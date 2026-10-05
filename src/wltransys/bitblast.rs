@@ -133,7 +133,7 @@ impl WlTransys {
                 latch,
                 bad,
                 constraint,
-                rel: dc,
+                rel: dc.into(),
                 next,
                 init,
                 justice,

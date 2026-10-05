@@ -18,7 +18,7 @@ use rIC3::{
     bmc::{BMC, BMCConfig},
     frontend::{Frontend, btor::BtorFrontend},
     transys::{Transys, certify::Restore},
-    wltransys::{WlTransys, bitblast::BitblastMap, symbol::WlTsSymbol},
+    wltransys::{bitblast::BitblastMap, symbol::WlTsSymbol},
 };
 use ratatui::crossterm::style::Stylize;
 use rayon::prelude::*;
@@ -72,11 +72,7 @@ impl Ric3Proj {
 pub struct CIll {
     rcfg: Ric3Config,
     rp: Ric3Proj,
-    #[allow(unused)]
-    wts: WlTransys,
     wsym: WlTsSymbol,
-    #[allow(unused)]
-    ots: Transys,
     ts: Transys,
     bb_map: BitblastMap,
     ts_rst: Restore,
@@ -90,7 +86,6 @@ impl CIll {
         CIllStat::init(&rp)?;
         let (wts, wsym) = btorfe.wts();
         let (mut ts, bb_map) = wts.bitblast_to_ts();
-        let ots = ts.clone();
         let mut ts_rst = Restore::new(&ts);
         with_log_level(LevelFilter::Warn, || ts.simplify(&mut ts_rst));
         ts.remove_gate_init(&mut ts_rst);
@@ -100,8 +95,6 @@ impl CIll {
             rp,
             btorfe,
             wsym,
-            wts,
-            ots,
             ts,
             ts_rst,
             bb_map,
@@ -113,10 +106,11 @@ impl CIll {
         info!("BMC: Checking correctness of all properties.");
         let bmc_start = Instant::now();
         let steps = [0, 1, 3, 5, 10, 15];
-        let mut results: Vec<(McResult, BMC)> = with_log_level(LevelFilter::Warn, || {
+        let min_res = with_log_level(LevelFilter::Warn, || {
             steps
                 .into_par_iter()
-                .map(|step| {
+                .enumerate()
+                .filter_map(|(order, step)| {
                     let mut cfg = BMCConfig::default();
                     cfg.preproc.scorr = false;
                     cfg.preproc.frts = false;
@@ -128,14 +122,14 @@ impl CIll {
                     }
                     let mut bmc = BMC::new(cfg, self.ts.clone());
                     let res = bmc.check();
-                    (res, bmc)
+                    if res.is_unsafe() {
+                        Some((order, res, bmc.witness().into_bl().unwrap()))
+                    } else {
+                        None
+                    }
                 })
-                .collect()
+                .min_by_key(|(order, res, _)| (res.into_unsafe().unwrap(), *order))
         });
-        results.retain(|(r, _)| r.is_unsafe());
-        let min_res = results
-            .into_iter()
-            .min_by_key(|(r, _)| r.into_unsafe().unwrap());
 
         let cex = self.rp.path("cill/cex");
         let cex_vcd = self.rp.path("cill/cex.vcd");
@@ -147,8 +141,7 @@ impl CIll {
         stat.save(&self.rp)?;
 
         match min_res {
-            Some((r, mut bmc)) => {
-                let witness = bmc.witness().into_bl().unwrap();
+            Some((_, r, witness)) => {
                 self.save_witness(&witness, cex, Some(&cex_vcd))?;
                 let name = &self.wsym.prop[witness.bad_id];
                 println!(

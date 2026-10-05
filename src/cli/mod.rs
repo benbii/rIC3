@@ -12,6 +12,7 @@ use crate::cli::{
     check::CheckConfig,
     cill::{CIllCommands, cill},
 };
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use giputils::hash::GHashSet;
 use rIC3::config::EngineConfig;
@@ -55,7 +56,12 @@ pub enum Commands {
     Build,
 
     /// CTI Guided Interactive Lemma Generation
+    #[command(subcommand_precedence_over_arg = true)]
     Cill {
+        /// Project directory (defaults to the current directory)
+        #[arg(value_name = "PATH", value_hint = clap::ValueHint::DirPath)]
+        path: Option<PathBuf>,
+
         #[command(subcommand)]
         cmd: CIllCommands,
     },
@@ -68,7 +74,14 @@ pub fn cli_main() -> anyhow::Result<()> {
         Commands::Build => build::build(),
         Commands::Check { chk, cfg } => check::check(chk, cfg),
         Commands::Clean => clean::clean(),
-        Commands::Cill { cmd } => cill(cmd),
+        Commands::Cill { path, cmd } => {
+            if let Some(path) = path {
+                std::env::set_current_dir(&path).with_context(|| {
+                    format!("cannot enter CIll project directory {}", path.display())
+                })?;
+            }
+            cill(cmd)
+        }
     }
 }
 
@@ -146,5 +159,35 @@ impl Dut {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cill_accepts_commands_with_or_without_project_directory() {
+        for path in [None, Some("project with spaces")] {
+            for command in ["check", "select", "abort"] {
+                let mut args = vec!["ric3", "cill"];
+                args.extend(path);
+                args.push(command);
+                if command == "select" {
+                    args.push("7");
+                }
+                let cli = Cli::try_parse_from(args).unwrap();
+                let Commands::Cill { path: parsed, cmd } = cli.command else {
+                    panic!("expected cill");
+                };
+                assert_eq!(parsed, path.map(PathBuf::from));
+                assert!(matches!(
+                    (command, cmd),
+                    ("check", CIllCommands::Check)
+                        | ("select", CIllCommands::Select { id: 7 })
+                        | ("abort", CIllCommands::Abort)
+                ));
+            }
+        }
     }
 }

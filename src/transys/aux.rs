@@ -7,10 +7,10 @@ impl Transys {
         let vars = VarRange::new_inclusive(self.max_var() + 1, rel.max_var());
         let mut next = GHashMap::new();
         for v in vars.clone() {
-            self.rel.add_rel(v, &rel[v]);
+            self.rel_mut().add_rel(v, &rel[v]);
         }
         for v in vars {
-            let n = self.rel.new_var();
+            let n = self.rel_mut().new_var();
             next.insert(v, n);
             let mut ncls = Vec::new();
             for cls in self.rel[n].iter() {
@@ -26,7 +26,7 @@ impl Transys {
                         .collect(),
                 );
             }
-            self.rel.add_rel(n, &ncls);
+            self.rel_mut().add_rel(n, &ncls);
         }
         for v in auxs.iter() {
             self.add_latch(*v, None, next[v].lit());

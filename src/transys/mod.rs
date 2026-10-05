@@ -18,6 +18,7 @@ use logicrs::{DagCnf, Lit, LitVec, LitVvec, Var, VarVMap, satif::Satif};
 use std::{
     fmt::{self, Display},
     mem::take,
+    sync::Arc,
 };
 
 pub trait TransysIf {
@@ -129,7 +130,7 @@ pub struct Transys {
     pub bad: LitVec,
     pub constraint: LitVec,
     pub justice: LitVec,
-    pub rel: DagCnf,
+    pub rel: Arc<DagCnf>,
 }
 
 impl TransysIf for Transys {
@@ -140,7 +141,7 @@ impl TransysIf for Transys {
 
     #[inline]
     fn new_var(&mut self) -> Var {
-        self.rel.new_var()
+        self.rel_mut().new_var()
     }
 
     #[inline]
@@ -202,14 +203,20 @@ impl Transys {
         Self::default()
     }
 
+    /// Share the relation on clone, copying it only when a model is modified.
+    #[inline]
+    pub fn rel_mut(&mut self) -> &mut DagCnf {
+        Arc::make_mut(&mut self.rel)
+    }
+
     pub fn unique_prime(&mut self, rst: &mut VarVMap) {
         let mut unique = GHashSet::new();
         unique.insert(Var::CONST);
         for l in self.latch.clone() {
             let mut n = self.next[&l];
             if unique.contains(&n.var()) {
-                let u = self.rel.new_var().lit();
-                self.rel.add_rel(u.var(), &LitVvec::cnf_assign(u, n));
+                let u = self.rel_mut().new_var().lit();
+                self.rel_mut().add_rel(u.var(), &LitVvec::cnf_assign(u, n));
                 self.next.insert(l, u);
                 if let Some(&r) = rst.get(&n.var()) {
                     rst.insert(u.var(), r);
@@ -231,7 +238,7 @@ impl Transys {
             return;
         }
         let bad = take(&mut self.bad);
-        self.bad = LitVec::from(self.rel.new_or(bad));
+        self.bad = LitVec::from(self.rel_mut().new_or(bad));
     }
 }
 
@@ -249,5 +256,41 @@ impl Display for Transys {
         self.rel.fmt(f)?;
         writeln!(f, "bad: {:?}", self.bad)?;
         writeln!(f, "constraint: {:?}", self.constraint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unroll::TransysUnroll;
+
+    #[test]
+    fn shared_relation_is_isolated_when_models_are_modified() {
+        let mut ts = Transys::new();
+        let input = ts.new_var();
+        ts.add_input(input);
+        let latch = ts.new_var();
+        ts.add_latch(latch, Some(Lit::constant(false)), input.lit());
+        let bad = ts.rel_mut().new_and([input.lit(), latch.lit()]);
+        ts.bad.push(bad);
+        let original_max = ts.max_var();
+
+        let mut copy = ts.clone();
+        let mut ctx = ts.ctx();
+        assert!(Arc::ptr_eq(&ts.rel, &copy.rel));
+        assert!(Arc::ptr_eq(&ts.rel, &ctx.rel));
+        copy.new_var();
+        ctx.new_var();
+        assert_eq!(ts.max_var(), original_max);
+        assert!(!Arc::ptr_eq(&ts.rel, &copy.rel));
+        assert!(!Arc::ptr_eq(&ts.rel, &ctx.rel));
+
+        let mut uts = TransysUnroll::new(&ts);
+        assert!(Arc::ptr_eq(&ts.rel, &uts.compile().rel));
+        uts.unroll();
+        let compiled = uts.compile();
+        assert!(compiled.max_var() > original_max);
+        assert!(!Arc::ptr_eq(&ts.rel, &compiled.rel));
+        assert_eq!(ts.max_var(), original_max);
     }
 }

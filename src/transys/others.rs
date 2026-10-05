@@ -66,7 +66,7 @@ impl Transys {
                 .iter()
                 .map(|cls| cls.iter().map(|l| lmap(*l)).collect())
                 .collect();
-            self.rel.add_rel(mv, &rel);
+            self.rel_mut().add_rel(mv, &rel);
         }
         for &l in other.bad.iter() {
             let lm = lmap(l);
@@ -117,8 +117,8 @@ impl Transys {
         self.init = init;
         let iv = rst.get_init_var(self);
         for (v, i) in eq {
-            let e = self.rel.new_xnor(v.lit(), i);
-            let c = self.rel.new_imply(iv.lit(), e);
+            let e = self.rel_mut().new_xnor(v.lit(), i);
+            let c = self.rel_mut().new_imply(iv.lit(), e);
             self.constraint.push(c);
         }
     }
@@ -128,7 +128,7 @@ impl Transys {
             .iter_mut()
             .chain(self.latch.iter_mut())
             .for_each(|v| *v = map(*v));
-        self.rel = self.rel.map(map);
+        self.rel = self.rel.map(map).into();
         for (k, v) in take(&mut self.init) {
             self.init.insert(map(k), v.map_var(map));
         }
@@ -147,11 +147,11 @@ impl Transys {
                 && let Some(x_init) = self.init(x)
             {
                 let y_init = x_init.not_if(!y.polarity());
-                if let Some(init) = self.init.get_mut(&y.var()) {
-                    let c = self.rel.new_xnor(*init, y_init);
+                if let Some(init) = self.init.get(&y.var()).copied() {
+                    let c = self.rel_mut().new_xnor(init, y_init);
                     if !c.is_constant(true) {
                         let iv = rst.get_init_var(self);
-                        let c = self.rel.new_imply(iv.lit(), c);
+                        let c = self.rel_mut().new_imply(iv.lit(), c);
                         self.constraint.push(c);
                     }
                 } else {
@@ -170,7 +170,7 @@ impl Transys {
         self.latch.retain(|l| !map.contains_key(l));
         self.init.retain(|l, _| !map.contains_key(l));
         self.next.retain(|l, _| !map.contains_key(l));
-        self.rel.replace(map);
+        self.rel_mut().replace(map);
         for l in self.next.values_mut().chain(self.init.values_mut()) {
             if let Some(m) = map.map_lit(*l) {
                 *l = m;

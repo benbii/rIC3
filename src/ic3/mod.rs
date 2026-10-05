@@ -342,7 +342,7 @@ impl Engine for IC3 {
         let mut invariants = self.inner_invariant();
         for c in self.ts.constraint.clone() {
             proof
-                .rel
+                .rel_mut()
                 .migrate(&self.ts.rel, c.var(), &mut self.rst.bvmap);
             invariants.push(LitVec::from(!c));
         }
@@ -353,11 +353,12 @@ impl Engine for IC3 {
         invariants.extend(self.rst.eq_invariant());
         let mut certifaiger_dnf = vec![];
         for cube in invariants {
-            certifaiger_dnf.push(proof.rel.new_and(cube));
+            certifaiger_dnf.push(proof.rel_mut().new_and(cube));
         }
-        let invariants = proof.rel.new_or(certifaiger_dnf);
-        let bad = proof.rel.new_or(proof.bad);
-        proof.bad = LitVec::from(proof.rel.new_or([invariants, bad]));
+        let invariants = proof.rel_mut().new_or(certifaiger_dnf);
+        let proof_bad = std::mem::take(&mut proof.bad);
+        let bad = proof.rel_mut().new_or(proof_bad);
+        proof.bad = LitVec::from(proof.rel_mut().new_or([invariants, bad]));
         McProof::Bl(BlProof { proof })
     }
 
