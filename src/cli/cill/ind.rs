@@ -1,11 +1,16 @@
 use crate::cli::{
     cache::Ric3Proj,
-    cill::{CIll, CIllState, kind::CIllKind, utils::CIllStat},
+    cill::{
+        CIll, CIllState,
+        kind::{CIllKind, CIllKindPreparation},
+        utils::CIllStat,
+        worker::{Worker, WorkerId, WorkerStage, ic3_hard_limit, release_unused_memory, supervise},
+    },
 };
 use btor::Btor;
 use chrono::TimeDelta;
-use giputils::{hash::GHashMap, logger::with_log_level};
-use log::{LevelFilter, info};
+use giputils::hash::GHashMap;
+use log::info;
 use logicrs::{
     LitVvec, VarSymbols,
     fol::{self, BvTermValue, TermValue},
@@ -16,7 +21,6 @@ use rIC3::{
     ic3::{IC3, IC3Config},
     transys::certify::BlWitness,
 };
-use rayon::prelude::*;
 use std::{
     fs::{self},
     mem::take,
@@ -32,63 +36,94 @@ impl CIll {
         cfg.pred_prop = true;
         cfg.preproc.preproc = false;
         cfg.time_limit = Some(60 + 6 * self.ts.bad.len() as u64);
-        let ic3_results: Vec<_> = with_log_level(LevelFilter::Warn, || {
-            (0..self.ts.bad.len())
-                .into_par_iter()
-                .map(|i| {
-                    let ic3res: Vec<_> = [true, false]
-                        .into_par_iter()
-                        .map(|lp| {
-                            let mut cfg = cfg.clone();
-                            cfg.local_proof = lp;
-                            cfg.inn = true;
-                            cfg.prop = Some(i);
-                            let mut ic3 = IC3::new(cfg, self.ts.clone(), VarSymbols::default());
-                            let res = ic3.check();
-                            let inv = ic3.invariant();
-                            (matches!(res, McResult::Safe), inv)
-                        })
-                        .collect();
-                    let [(sr, mut si), (ir, ii)] = ic3res.try_into().unwrap();
-                    si.extend(ii);
-                    (sr || ir, si)
-                })
-                .collect()
-        });
-        let mut invariants = LitVvec::new();
-        let mut results = Vec::new();
-        let mut ic3_proved = Vec::new();
-        for (id, (r, inv)) in ic3_results.into_iter().enumerate() {
-            if r {
-                ic3_proved.push(id);
+        let hard_limit = ic3_hard_limit(cfg.time_limit.unwrap());
+        let model = Arc::new(self.ts.clone());
+        let mut workers = Vec::with_capacity(2 * self.ts.bad.len());
+        for prop in 0..self.ts.bad.len() {
+            for local in [true, false] {
+                let mut cfg = cfg.clone();
+                cfg.local_proof = local;
+                cfg.inn = true;
+                cfg.prop = Some(prop);
+                let model = Arc::clone(&model);
+                workers.push(Worker::spawn(
+                    WorkerId::Ic3 { prop, local },
+                    Some(hard_limit),
+                    move |control| {
+                        let mut ic3 = IC3::new(cfg, (*model).clone(), VarSymbols::default());
+                        control.register_stop(ic3.get_stop_ctrl());
+                        if control.is_ignored() {
+                            return (false, Vec::new());
+                        }
+                        control.set_stage(WorkerStage::Checking);
+                        let res = ic3.check();
+                        control.set_stage(WorkerStage::Invariants);
+                        let inv = if control.is_ignored() {
+                            Vec::new()
+                        } else {
+                            ic3.invariant()
+                        };
+                        control.set_stage(WorkerStage::Cleanup);
+                        drop(ic3);
+                        (matches!(res, McResult::Safe), inv)
+                    },
+                )?);
             }
-            results.push(r);
-            invariants.extend(inv);
         }
+        drop(model);
+        let mut invariants = LitVvec::new();
+        let mut results = vec![false; self.ts.bad.len()];
+        let summary = supervise("IC3", workers, |index, (proved, inv)| {
+            // Launch order is property-major, with both modes adjacent. The
+            // collector runs only on this thread; completion order is irrelevant.
+            results[index / 2] |= proved;
+            invariants.extend(inv);
+        })?;
+        let ic3_proved: Vec<_> = results
+            .iter()
+            .enumerate()
+            .filter_map(|(id, proved)| proved.then_some(id))
+            .collect();
         if !ic3_proved.is_empty() {
             info!("IC3 proved {:?} prop.", ic3_proved);
         }
         invariants.subsume_simplify();
         self.rp.save_serde_obj(&invariants, "cill/inv.ron")?;
-        let invariants = Arc::new(invariants);
-        let kind_results: Vec<_> = with_log_level(LevelFilter::Error, || {
-            results
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| !**r)
-                .map(|(b, _)| b)
-                .collect::<Vec<_>>()
-                .into_par_iter()
-                .map(|b| {
-                    let mut kind = CIllKind::new(b, self.ts.clone(), Arc::clone(&invariants), None);
-                    let r = kind.check().is_safe();
-                    (b, r)
-                })
-                .collect()
-        });
-
-        for (b, r) in kind_results {
-            results[b] = r;
+        release_unused_memory(summary.ignored);
+        let remaining: Vec<_> = results
+            .iter()
+            .enumerate()
+            .filter_map(|(id, proved)| (!*proved).then_some(id))
+            .collect();
+        info!(
+            "3-induction: {} properties remain unproved by IC3.",
+            remaining.len()
+        );
+        if !remaining.is_empty() {
+            let prepared = Arc::new(CIllKindPreparation::new(
+                self.ts.clone(),
+                Arc::new(invariants),
+            ));
+            let mut workers = Vec::with_capacity(remaining.len());
+            for prop in remaining {
+                let prepared = Arc::clone(&prepared);
+                workers.push(Worker::spawn(
+                    WorkerId::Induction(prop),
+                    None,
+                    move |control| {
+                        let mut kind = CIllKind::from_prepared(prop, prepared, None);
+                        control.set_stage(WorkerStage::Checking);
+                        let proved = kind.check().is_safe();
+                        control.set_stage(WorkerStage::Cleanup);
+                        drop(kind);
+                        (prop, proved)
+                    },
+                )?);
+            }
+            drop(prepared);
+            supervise("3-induction", workers, |_, (prop, proved)| {
+                results[prop] = proved
+            })?;
         }
         self.res = results;
         let res = self.res.iter().all(|l| *l);

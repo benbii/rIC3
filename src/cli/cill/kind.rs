@@ -9,16 +9,36 @@ use rIC3::{
 };
 use std::sync::Arc;
 
+pub struct CIllKindPreparation {
+    uts: TransysUnroll<Transys>,
+    local_cst: Arc<LitVvec>,
+    ots: Transys,
+    rst: Restore,
+}
+
+impl CIllKindPreparation {
+    pub fn new(ts: Transys, local_cst: Arc<LitVvec>) -> Self {
+        let rst = Restore::new(&ts);
+        assert!(!ts.has_gate_init());
+        let mut uts = TransysUnroll::new(&ts);
+        uts.enable_simple_path();
+        uts.unroll_to(3);
+        Self {
+            uts,
+            local_cst,
+            ots: ts,
+            rst,
+        }
+    }
+}
+
 pub struct CIllKind {
     prop: usize,
-    uts: TransysUnroll<Transys>,
+    prepared: Arc<CIllKindPreparation>,
     solver: Box<dyn Satif>,
     slv_trans_k: usize,
     slv_bad_k: usize,
-    local_cst: Arc<LitVvec>,
     wit_assume: Option<BlWitness>,
-    ots: Transys,
-    rst: Restore,
 }
 
 impl CIllKind {
@@ -28,28 +48,34 @@ impl CIllKind {
         local_cst: Arc<LitVvec>,
         wit_assume: Option<BlWitness>,
     ) -> Self {
-        let ots = ts.clone();
-        let rst = Restore::new(&ts);
-        assert!(!ts.has_gate_init());
-        let mut uts = TransysUnroll::new(&ts);
-        uts.enable_simple_path();
+        Self::from_prepared(
+            prop,
+            Arc::new(CIllKindPreparation::new(ts, local_cst)),
+            wit_assume,
+        )
+    }
+
+    pub fn from_prepared(
+        prop: usize,
+        prepared: Arc<CIllKindPreparation>,
+        wit_assume: Option<BlWitness>,
+    ) -> Self {
+        assert!(prop < prepared.uts.ts.bad.len());
         let solver: Box<dyn Satif> = Box::new(cadical::CaDiCaL::new());
         Self {
             prop,
-            uts,
+            prepared,
             solver,
             slv_trans_k: 0,
             slv_bad_k: 0,
-            ots,
-            rst,
-            local_cst,
             wit_assume,
         }
     }
 
     fn load_trans_to(&mut self, k: usize) {
         while self.slv_trans_k < k + 1 {
-            self.uts
+            self.prepared
+                .uts
                 .load_trans(self.solver.as_mut(), self.slv_trans_k, true);
             self.slv_trans_k += 1;
         }
@@ -57,12 +83,16 @@ impl CIllKind {
 
     fn load_bad_to(&mut self, k: usize) {
         while self.slv_bad_k < k + 1 {
-            for b in self.uts.lits_next(&self.uts.ts.bad, self.slv_bad_k) {
+            for b in self
+                .prepared
+                .uts
+                .lits_next(&self.prepared.uts.ts.bad, self.slv_bad_k)
+            {
                 self.solver.add_clause(&[!b]);
             }
-            for c in self.local_cst.iter() {
-                let c: LitVec = c.iter().map(|l| self.rst.forward(*l)).collect();
-                let c: LitVec = self.uts.lits_next(c, self.slv_bad_k).collect();
+            for c in self.prepared.local_cst.iter() {
+                let c: LitVec = c.iter().map(|l| self.prepared.rst.forward(*l)).collect();
+                let c: LitVec = self.prepared.uts.lits_next(c, self.slv_bad_k).collect();
                 self.solver.add_clause(&!c);
             }
             self.slv_bad_k += 1;
@@ -73,9 +103,10 @@ impl CIllKind {
         let Some(wit) = &self.wit_assume else {
             return;
         };
-        assert!(wit.len() == self.uts.num_unroll + 1);
-        for k in 0..=self.uts.num_unroll {
+        assert!(wit.len() == self.prepared.uts.num_unroll + 1);
+        for k in 0..=self.prepared.uts.num_unroll {
             for l in self
+                .prepared
                 .uts
                 .lits_next(wit.input[k].iter().chain(wit.state[k].iter()), k)
             {
@@ -88,11 +119,13 @@ impl CIllKind {
 impl Engine for CIllKind {
     fn check(&mut self) -> McResult {
         let k = 3;
-        self.uts.unroll_to(k);
         self.load_trans_to(k);
         self.load_witness_assume();
         self.load_bad_to(k - 1);
-        let bad = self.uts.lit_next(self.uts.ts.bad[self.prop], k);
+        let bad = self
+            .prepared
+            .uts
+            .lit_next(self.prepared.uts.ts.bad[self.prop], k);
         let res = self.solver.solve(&[bad]);
         if !res {
             return McResult::Safe;
@@ -101,13 +134,13 @@ impl Engine for CIllKind {
     }
 
     fn proof(&mut self) -> McProof {
-        let mut ts = self.ots.clone();
-        let eqi = self.rst.eq_invariant();
+        let mut ts = self.prepared.ots.clone();
+        let eqi = self.prepared.rst.eq_invariant();
         let mut certifaiger_dnf = vec![];
         for cube in eqi {
             certifaiger_dnf.push(ts.rel_mut().new_and(cube));
         }
-        for lc in self.local_cst.iter() {
+        for lc in self.prepared.local_cst.iter() {
             certifaiger_dnf.push(ts.rel_mut().new_and(lc));
         }
         certifaiger_dnf.extend(std::mem::take(&mut ts.bad));
@@ -120,7 +153,7 @@ impl Engine for CIllKind {
         let mut proof = ts.clone();
         let ni = proof.input.len();
         let nl = proof.latch.len();
-        let k = self.uts.num_unroll;
+        let k = self.prepared.uts.num_unroll;
         let mut inputs = proof.input.clone();
         let mut latchs = proof.latch.clone();
         let mut next = proof.next.clone();
@@ -224,17 +257,17 @@ impl Engine for CIllKind {
     }
 
     fn witness(&mut self) -> McWitness {
-        let mut wit = self.uts.witness(self.solver.as_ref());
+        let mut wit = self.prepared.uts.witness(self.solver.as_ref());
         let f = |k: usize| {
-            if k < self.uts.num_unroll {
-                !&self.uts.ts.bad
+            if k < self.prepared.uts.num_unroll {
+                !&self.prepared.uts.ts.bad
             } else {
                 LitVec::new()
             }
         };
         wit.bad_id = self.prop;
-        wit.lift(&self.uts, Some(f));
-        wit = self.rst.restore_witness(&wit);
+        wit.lift(&self.prepared.uts, Some(f));
+        wit = self.prepared.rst.restore_witness(&wit);
         McWitness::Bl(wit)
     }
 }
@@ -257,7 +290,7 @@ mod tests {
         let relation = Arc::clone(&ts.rel);
 
         let mut kind = CIllKind::new(0, ts.clone(), Arc::new(LitVvec::new()), None);
-        assert!(Arc::ptr_eq(&relation, &kind.uts.ts.rel));
+        assert!(Arc::ptr_eq(&relation, &kind.prepared.uts.ts.rel));
         assert!(matches!(kind.check(), McResult::Unknown(Some(3))));
         let witness = kind.witness().into_bl().unwrap();
         assert_eq!(witness.len(), 4);
@@ -265,9 +298,53 @@ mod tests {
         let invariants = Arc::new(LitVvec::from_iter([LitVec::from(latch[0])]));
         let weak = Arc::downgrade(&invariants);
         let mut blocked = CIllKind::new(0, ts, Arc::clone(&invariants), None);
-        assert!(Arc::ptr_eq(&invariants, &blocked.local_cst));
+        assert!(Arc::ptr_eq(&invariants, &blocked.prepared.local_cst));
         assert!(blocked.check().is_safe());
         drop((blocked, invariants));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn shares_preparation_with_private_solvers_and_preserves_cti_rechecking() {
+        let mut ts = Transys::new();
+        let mut latch = Vec::new();
+        for _ in 0..4 {
+            let var = ts.new_var();
+            let next = latch.last().copied().unwrap_or(Lit::constant(false));
+            ts.add_latch(var, Some(Lit::constant(false)), next);
+            latch.push(var.lit());
+        }
+        ts.bad.extend([Lit::constant(false), latch[3]]);
+        let prepared = Arc::new(CIllKindPreparation::new(
+            ts.clone(),
+            Arc::new(LitVvec::new()),
+        ));
+        let weak = Arc::downgrade(&prepared);
+        let mut proved = CIllKind::from_prepared(0, Arc::clone(&prepared), None);
+        let mut unproved = CIllKind::from_prepared(1, Arc::clone(&prepared), None);
+        assert!(Arc::ptr_eq(&proved.prepared, &unproved.prepared));
+        assert!(!std::ptr::eq(
+            proved.solver.as_ref(),
+            unproved.solver.as_ref()
+        ));
+        let proved_join = std::thread::spawn(move || proved.check().is_safe());
+        assert!(matches!(unproved.check(), McResult::Unknown(Some(3))));
+        assert!(proved_join.join().unwrap());
+        let witness = unproved.witness().into_bl().unwrap();
+        assert_eq!(witness.bad_id, 1);
+        assert_eq!(witness.len(), 4);
+
+        // The same CTI is permitted by the original formula and excluded when
+        // the newly imported invariant forbids its arbitrary starting state.
+        let mut replay = CIllKind::from_prepared(1, Arc::clone(&prepared), Some(witness.clone()));
+        assert!(matches!(replay.check(), McResult::Unknown(Some(3))));
+        let invariants = Arc::new(LitVvec::from_iter([LitVec::from(latch[0])]));
+        let mut blocked = CIllKind::new(1, ts, invariants, Some(witness));
+        assert!(blocked.check().is_safe());
+
+        drop((prepared, unproved));
+        assert!(weak.upgrade().is_some());
+        drop(replay);
         assert!(weak.upgrade().is_none());
     }
 }

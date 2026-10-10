@@ -1,6 +1,7 @@
 mod ind;
 mod kind;
 mod utils;
+mod worker;
 
 use super::{Ric3Config, cache::Ric3Proj, yosys::Yosys};
 use crate::{cli::cache::DutHash, logger_init};
@@ -21,11 +22,11 @@ use rIC3::{
     wltransys::{bitblast::BitblastMap, symbol::WlTsSymbol},
 };
 use ratatui::crossterm::style::Stylize;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::{env, fs, time::Instant};
+use std::{env, fs, sync::Arc, time::Instant};
 use strum::AsRefStr;
 use utils::CIllStat;
+use worker::{Worker, WorkerId, WorkerStage, supervise};
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CIllCommands {
@@ -106,30 +107,45 @@ impl CIll {
         info!("BMC: Checking correctness of all properties.");
         let bmc_start = Instant::now();
         let steps = [0, 1, 3, 5, 10, 15];
-        let min_res = with_log_level(LevelFilter::Warn, || {
-            steps
-                .into_par_iter()
-                .enumerate()
-                .filter_map(|(order, step)| {
-                    let mut cfg = BMCConfig::default();
-                    cfg.preproc.scorr = false;
-                    cfg.preproc.frts = false;
-                    if step == 0 {
-                        cfg.end = 5;
-                    } else {
-                        cfg.time_limit = Some(15);
-                        cfg.step = step;
-                    }
-                    let mut bmc = BMC::new(cfg, self.ts.clone());
-                    let res = bmc.check();
-                    if res.is_unsafe() {
-                        Some((order, res, bmc.witness().into_bl().unwrap()))
-                    } else {
-                        None
-                    }
-                })
-                .min_by_key(|(order, res, _)| (res.into_unsafe().unwrap(), *order))
-        });
+        let model = Arc::new(self.ts.clone());
+        let mut workers = Vec::with_capacity(steps.len());
+        for (order, step) in steps.into_iter().enumerate() {
+            let model = Arc::clone(&model);
+            workers.push(Worker::spawn(WorkerId::Bmc(order), None, move |control| {
+                let mut cfg = BMCConfig::default();
+                cfg.preproc.scorr = false;
+                cfg.preproc.frts = false;
+                if step == 0 {
+                    cfg.end = 5;
+                } else {
+                    cfg.time_limit = Some(15);
+                    cfg.step = step;
+                }
+                let mut bmc = BMC::new(cfg, (*model).clone());
+                control.set_stage(WorkerStage::Checking);
+                let res = bmc.check();
+                let result = if res.is_unsafe() {
+                    Some((order, res, bmc.witness().into_bl().unwrap()))
+                } else {
+                    None
+                };
+                control.set_stage(WorkerStage::Cleanup);
+                drop(bmc);
+                result
+            })?);
+        }
+        drop(model);
+        let mut min_res: Option<(usize, McResult, rIC3::transys::certify::BlWitness)> = None;
+        supervise("BMC", workers, |_, candidate| {
+            if let Some((order, res, witness)) = candidate {
+                let key = (res.into_unsafe().unwrap(), order);
+                if min_res.as_ref().is_none_or(|(old_order, old_res, _)| {
+                    key < (old_res.into_unsafe().unwrap(), *old_order)
+                }) {
+                    min_res = Some((order, res, witness));
+                }
+            }
+        })?;
 
         let cex = self.rp.path("cill/cex");
         let cex_vcd = self.rp.path("cill/cex.vcd");
@@ -164,7 +180,10 @@ impl CIll {
 
 pub fn cill(cmd: CIllCommands) -> anyhow::Result<()> {
     if env::var("RUST_LOG").is_err() {
-        unsafe { env::set_var("RUST_LOG", "info") };
+        // Keep engine logs quiet while supervisor INFO/WARN messages remain
+        // visible. No worker changes the process-wide log level.
+        // IntervalLogger emits under its own module rather than the engine's.
+        unsafe { env::set_var("RUST_LOG", "info,rIC3=warn,giputils::logger=warn") };
     }
     logger_init();
     let rcfg = Ric3Config::from_file("ric3.toml")?;
