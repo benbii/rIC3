@@ -23,8 +23,7 @@ use rIC3::{
 };
 use ratatui::crossterm::style::Stylize;
 use serde::{Deserialize, Serialize};
-use std::{env, fs, sync::Arc, time::Instant};
-use strum::AsRefStr;
+use std::{env, fs, sync::Arc, time::{Duration, Instant}};
 use utils::CIllStat;
 use worker::{Worker, WorkerId, WorkerStage, supervise};
 
@@ -38,12 +37,33 @@ pub enum CIllCommands {
 
     /// Select porperty that not inductive to generate CTI
     Select { id: usize },
+
+    /// Set induction depth (default: 3) and abort any active CTI
+    SetIndDepth {
+        /// Number of induction transitions (must be positive)
+        num: usize,
+    },
 }
 
-#[derive(Serialize, Deserialize, AsRefStr)]
-enum CIllState {
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+enum CIllPhase {
     Check,
     Block(String),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct CIllState {
+    phase: CIllPhase,
+    ind_depth: usize,
+}
+
+impl Default for CIllState {
+    fn default() -> Self {
+        Self {
+            phase: CIllPhase::Check,
+            ind_depth: 3,
+        }
+    }
 }
 
 impl Ric3Proj {
@@ -51,13 +71,15 @@ impl Ric3Proj {
         let p = self.path("cill/state.ron");
         if p.exists() {
             let state: CIllState = ron::from_str(&fs::read_to_string(p)?)?;
+            anyhow::ensure!(state.ind_depth > 0, "CIll induction depth must be positive");
             Ok(state)
         } else {
-            Ok(CIllState::Check)
+            Ok(CIllState::default())
         }
     }
 
     fn set_cill_state(&self, s: CIllState) -> anyhow::Result<()> {
+        create_dir_if_not_exists(self.path("cill"))?;
         let p = self.path("cill/state.ron");
         fs::write(p, ron::to_string(&s)?)?;
         Ok(())
@@ -79,10 +101,17 @@ pub struct CIll {
     ts_rst: Restore,
     btorfe: BtorFrontend,
     res: Vec<bool>,
+    ind_depth: usize,
 }
 
 impl CIll {
-    pub fn new(rcfg: Ric3Config, rp: Ric3Proj, mut btorfe: BtorFrontend) -> anyhow::Result<Self> {
+    pub fn new(
+        rcfg: Ric3Config,
+        rp: Ric3Proj,
+        mut btorfe: BtorFrontend,
+        ind_depth: usize,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(ind_depth > 0, "CIll induction depth must be positive");
         create_dir_if_not_exists(rp.path("cill"))?;
         CIllStat::init(&rp)?;
         let (wts, wsym) = btorfe.wts();
@@ -100,6 +129,7 @@ impl CIll {
             ts_rst,
             bb_map,
             res: Vec::new(),
+            ind_depth,
         })
     }
 
@@ -111,7 +141,8 @@ impl CIll {
         let mut workers = Vec::with_capacity(steps.len());
         for (order, step) in steps.into_iter().enumerate() {
             let model = Arc::clone(&model);
-            workers.push(Worker::spawn(WorkerId::Bmc(order), None, move |control| {
+            let t = Duration::from_secs(30);
+            workers.push(Worker::spawn(WorkerId::Bmc(order), Some(t), move |control| {
                 let mut cfg = BMCConfig::default();
                 cfg.preproc.scorr = false;
                 cfg.preproc.frts = false;
@@ -186,17 +217,40 @@ pub fn cill(cmd: CIllCommands) -> anyhow::Result<()> {
         unsafe { env::set_var("RUST_LOG", "info,rIC3=warn,giputils::logger=warn") };
     }
     logger_init();
-    let rcfg = Ric3Config::from_file("ric3.toml")?;
     let rp = Ric3Proj::new()?;
+    if let CIllCommands::SetIndDepth { num } = cmd {
+        return set_ind_depth(rp, num);
+    }
+    let rcfg = Ric3Config::from_file("ric3.toml")?;
     let cill_state = rp.get_cill_state()?;
     match cmd {
         CIllCommands::Check => check(rcfg, rp, cill_state),
         CIllCommands::Abort => abort(rcfg, rp, cill_state),
         CIllCommands::Select { id } => select(rcfg, rp, cill_state, id),
+        CIllCommands::SetIndDepth { .. } => unreachable!(),
     }
 }
 
-fn check(rcfg: Ric3Config, rp: Ric3Proj, _state: CIllState) -> anyhow::Result<()> {
+fn set_ind_depth(rp: Ric3Proj, num: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(num > 0, "CIll induction depth must be positive");
+    let mut state = rp.get_cill_state()?;
+    if state.ind_depth != num {
+        if matches!(state.phase, CIllPhase::Block(_)) {
+            rp.clear_cti()?;
+            state.phase = CIllPhase::Check;
+            println!("Active CTI aborted.");
+        }
+        // Saved proof results describe which assertions need a CTI at the old
+        // depth, so require a fresh check before selecting at the new depth.
+        remove_if_exists(rp.path("cill/select.ron"))?;
+    }
+    state.ind_depth = num;
+    rp.set_cill_state(state)?;
+    println!("CIll induction depth set to {num}.");
+    Ok(())
+}
+
+fn check(rcfg: Ric3Config, rp: Ric3Proj, state: CIllState) -> anyhow::Result<()> {
     recreate_dir(rp.path("tmp"))?;
     let dut_hash = rcfg.dut.src_hash()?;
     match rp.check_cached_dut(&dut_hash)? {
@@ -216,7 +270,7 @@ fn check(rcfg: Ric3Config, rp: Ric3Proj, _state: CIllState) -> anyhow::Result<()
 
     let btor = Btor::from_file(rp.path("dut/dut.btor"));
     let btorfe = BtorFrontend::new(btor);
-    let mut cill = CIll::new(rcfg, rp.clone(), btorfe)?;
+    let mut cill = CIll::new(rcfg, rp.clone(), btorfe, state.ind_depth)?;
 
     if !matches!(cill.check_safety()?, McResult::Unknown(_)) {
         return Ok(());
@@ -238,7 +292,7 @@ fn check(rcfg: Ric3Config, rp: Ric3Proj, _state: CIllState) -> anyhow::Result<()
     };
     cill.rp.save_serde_obj(&select_info, "cill/select.ron")?;
     cill.print_ind_res()?;
-    if let CIllState::Block(prop) = rp.get_cill_state()? {
+    if let CIllPhase::Block(prop) = rp.get_cill_state()?.phase {
         if cill.check_cti()? {
             println!("{}", "The CTI has been successfully blocked.".green());
             rp.clear_cti()?;
@@ -257,7 +311,9 @@ fn check(rcfg: Ric3Config, rp: Ric3Proj, _state: CIllState) -> anyhow::Result<()
     println!(
         "Please run 'ric3 cill select <ID>' to select an non-inductive assertion for CTI generation."
     );
-    rp.set_cill_state(CIllState::Check)
+    let mut state = rp.get_cill_state()?;
+    state.phase = CIllPhase::Check;
+    rp.set_cill_state(state)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -266,19 +322,22 @@ struct SelectInfo {
     dh: DutHash,
 }
 
-fn select(rcfg: Ric3Config, rp: Ric3Proj, state: CIllState, id: usize) -> anyhow::Result<()> {
+fn select(rcfg: Ric3Config, rp: Ric3Proj, mut state: CIllState, id: usize) -> anyhow::Result<()> {
     if !rp.path("cill/select.ron").exists() {
         println!("Unable to select: `cill check` has not been run. Please run `cill check`.");
+        return Ok(());
     }
-    if let CIllState::Block(p) = state {
+    if let CIllPhase::Block(p) = &state.phase {
         println!("A CTI for {p} already exists. It has been cleared.");
         rp.clear_cti()?;
-        rp.set_cill_state(CIllState::Check)?;
+        state.phase = CIllPhase::Check;
+        rp.set_cill_state(state.clone())?;
     }
     let select_info: SelectInfo = rp.load_serde_obj("cill/select.ron")?;
     if select_info.dh != rcfg.dut.src_hash()? {
         println!("DUT modified, selection cannot proceed. Please re-run the 'check'.");
-        rp.set_cill_state(CIllState::Check)?;
+        state.phase = CIllPhase::Check;
+        rp.set_cill_state(state)?;
         return Ok(());
     }
     let rcfg = Ric3Config::from_file("ric3.toml")?;
@@ -288,7 +347,7 @@ fn select(rcfg: Ric3Config, rp: Ric3Proj, state: CIllState, id: usize) -> anyhow
     ));
     let btor = Btor::from_file(rp.path("dut/dut.btor"));
     let btorfe = BtorFrontend::new(btor);
-    let mut cill = CIll::new(rcfg, rp.clone(), btorfe)?;
+    let mut cill = CIll::new(rcfg, rp.clone(), btorfe, state.ind_depth)?;
     cill.res = select_info.res;
     if cill.res[id] {
         cill.print_ind_res()?;
@@ -305,19 +364,69 @@ fn select(rcfg: Ric3Config, rp: Ric3Proj, state: CIllState, id: usize) -> anyhow
         "CTI VCD generated in {}.",
         rp.path("cill/cti.vcd").display()
     );
-    rp.set_cill_state(CIllState::Block(name.to_string()))
+    state.phase = CIllPhase::Block(name.to_string());
+    rp.set_cill_state(state)
 }
 
-fn abort(_rcfg: Ric3Config, rp: Ric3Proj, state: CIllState) -> anyhow::Result<()> {
-    match state {
-        CIllState::Check => {
+fn abort(_rcfg: Ric3Config, rp: Ric3Proj, mut state: CIllState) -> anyhow::Result<()> {
+    match state.phase {
+        CIllPhase::Check => {
             println!("No CTI exists; abort is not required.");
         }
-        CIllState::Block(_) => {
+        CIllPhase::Block(_) => {
             rp.clear_cti()?;
             println!("Successfully aborted the CTI.");
-            rp.set_cill_state(CIllState::Check)?;
+            state.phase = CIllPhase::Check;
+            rp.set_cill_state(state)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cill_state_defaults_to_depth_three_and_round_trips() {
+        let state = CIllState::default();
+        assert_eq!(state.ind_depth, 3);
+        assert!(matches!(state.phase, CIllPhase::Check));
+
+        let encoded = ron::to_string(&state).unwrap();
+        let decoded: CIllState = ron::from_str(&encoded).unwrap();
+        assert_eq!(decoded, state);
+
+        let state = CIllState {
+            phase: CIllPhase::Block("o_example".to_string()),
+            ind_depth: 5,
+        };
+        let encoded = ron::to_string(&state).unwrap();
+        let decoded: CIllState = ron::from_str(&encoded).unwrap();
+        assert_eq!(decoded, state);
+    }
+
+    #[test]
+    fn setting_depth_aborts_cti_and_invalidates_old_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let rp = Ric3Proj::with_path(temp.path().to_path_buf());
+        create_dir_if_not_exists(rp.path("cill")).unwrap();
+        fs::write(rp.path("cill/cti"), "old CTI").unwrap();
+        fs::write(rp.path("cill/cti.vcd"), "old VCD").unwrap();
+        fs::write(rp.path("cill/select.ron"), "old selection").unwrap();
+        rp.set_cill_state(CIllState {
+            phase: CIllPhase::Block("o_example".to_string()),
+            ind_depth: 3,
+        })
+        .unwrap();
+
+        set_ind_depth(rp.clone(), 5).unwrap();
+
+        let state = rp.get_cill_state().unwrap();
+        assert_eq!(state.ind_depth, 5);
+        assert_eq!(state.phase, CIllPhase::Check);
+        assert!(!rp.path("cill/cti").exists());
+        assert!(!rp.path("cill/cti.vcd").exists());
+        assert!(!rp.path("cill/select.ron").exists());
+    }
 }

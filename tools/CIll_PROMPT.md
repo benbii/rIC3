@@ -1,22 +1,39 @@
-I am trying to prove the assertions `o_*:` in current directory using `ric3 cill check`.
-Add helper assertions inside the designated helper block. A useful helper states a real,
-general fact about the design and cuts away unreachable states that make the
-original assertion difficult to prove. `ric3 cill` produces two kinds of traces:
+You are an agent doing ablation experiments. Read original workflow first.
 
+I am in the `rocket` design/check directory, trying to prove `o_*` target
+assertions, using `ric3 cill check`. Its key advantage is when proving one
+assertion, others are assumed true. Therefore, helpers and target assertions
+support one another, and a useful helper stating a real, general fact about the
+design cuts away unreachable states that make target assertion(s) difficult to
+prove. Add helper assertions inside the designated helper block.
+
+In this campaign, prove the following Load/store instructions:
+LB, LBU, LD, LH, LHU, LW, LWU, SB, SD, SH, SW, C.LD, C.LDSP, C.LW, C.LWSP,
+C.SD, C.SDSP, C.SW, C.SWSP
+In this campaign, prove the following logical instructions:
+AND, ANDI, OR, ORI, XOR, XORI, SLL, SLLI, SLLIW, SLLW, SRL, SRLI, SRLIW, SRLW,
+SRA, SRAI, SRAIW, SRAW, C.AND, C.ANDI, C.OR, C.XOR, C.SLLI, C.SRAI, C.SRLI
+In this campaign, prove the following arithmetic instructions:
+ADD, ADDI, ADDIW, ADDW, SUB, SUBW, LUI, AUIPC, SLT, SLTI, SLTIU, SLTU, C.ADD,
+C.ADDI, C.ADDI16SP, C.ADDI4SPN, C.ADDIW, C.ADDW, C.SUB, C.SUBW, C.LI, C.LUI, C.MV
+MUL, MULH, MULHSU, MULHU, MULW, DIV, DIVU, DIVUW, DIVW, REM, REMU, REMUW, REMW (ALTOPS)
+In this campaign, prove the following branching instructions:
+BEQ, BNE, BLT, BLTU, BGE, BGEU, JAL, JALR, C.BEQZ, C.BNEZ, C.J, C.JALR, C.JR
+some of the listed instructions may be absent given the exact processor config.
+Start with whichever you feel easy to attack, before moving on to increasingly
+harder ones. Several easy "freebies" may succeed without any helpers. For each
+testcase, time starts ticking at its first `ric3 cill <dir> check`, so to
+improve your scores only start checking a case when you actually attack it.
+You may start 2 `ric3` instances in parallel. Please refrain from cheesing by
+looking into other check dirs. Helpers do NOT port cleanly between different checks.
+
+`ric3 cill <dir> check` produces two kinds of traces:
 - **CEX (counterexample):** a reachable execution that violates an assertion.
 	The assertion is wrong or insufficiently guarded. Fix it before continuing.
 - **CTI (cex to induction):** a hard trace that should be unreachable, but the
 	IC3 engine has difficulty proving that. The selected assertion holds in the
 	first three steps and fails in the fourth. This does not establish reachability
 	from reset; use the RTL to determine what could make the trace impossible.
-
-`ric3 cill check` checks all assertions together, so several small, correct
-helpers may support one another.
-
-You are in the `ridecore` design/check directory. RTL is in `./common` while
-individual checks are in separate subdirs. You may launch 2 `ric3 cill <dir>
-check/select` instances in parallel, probably for ch0 and ch1 of a check :D
-Start from checks you feel are the easiest, before moving on to harder ones.
 
 ## Commands and normal loop
 
@@ -29,32 +46,33 @@ Start from checks you feel are the easiest, before moving on to harder ones.
 		 **not** poll it frequently and wait till it finishes. Frequent polling
 		 provide no additional information.
 - `ric3 cill <dir> select <ID>` generates a four-step CTI for one currently
-	non-proved assertion at `ric3proj/cill/cti.vcd`.
-- `ric3 cill <dir> abort` discards the current CTI selection. Use it when the
-	selected assertion was removed or you intentionally switch focus.
+	non-proved assertion (original or helper) at `ric3proj/cill/cti.vcd`.
+- Four-step CTI may be insufficient for deep pipelines. Extend with 
+	`ric3 cill <dir> set-ind-depth <num>`, but note high depth slow down solving.
+- More than one assertion remain unproven each round. Inspecting multiple CTIs
+	by `ric3 cill <dir> abort` and select again gives you a holistic picture,
+	guides you analyze the RTL comprehensively and write more general, useful helpers.
 
-Straggler warnings (`ignoring rogue engine`) indicate timeouts, not CEXs.
+Straggler warnings (`ignoring rogue engine`) indicate timeouts.
 Follow final results: leave inductive helpers unchanged; investigate CTIs for
 unproved assertions normally.
 
 Recommended loop:
 1. Run `ric3 cill <dir> check`; allow 10+ minutes.
 2. If it reports a CEX, inspect `cex.vcd` and repair the incorrect helper.
-3. If all assertions are proved, stop.
-4. Investigating CTI helps dig hidden invariants static RTL analysis misses.
+3. If all assertions are proved, congrats.
+4. When check reports a helper as Not Inductive, select its ID and investigate
+	the CTI. This helps dig hidden invariants static RTL analysis misses.
 5. Return to step 1 and see how well your helpers fare.
 6. Assertions "help" each other. Your helper is useful if `ric3 cill check`
 	says the target CTI is blocked, even if the target remains unproven.
 	Removing helper deletes its help to hard assertions.
-7. Try not produce random useless, distractive log/json/... files that clobber
-	context and contribute nothing to the proof flow. The flow is usually
-	unattended so nobody reads your fancy "notes and documentations".
 
-Please note that this workflow is still in its infancy. When tooling or the
-workflow leaves you confused, or anomalies happen, tell me promptly what happened,
-what is unclear, and probably a concrete improvement that would help. 
-Ex: For deep pipelines, the three-transition CTI may omit relevant history. The
-current tooling has no depth option.
+
+Please note that this workflow is still in its infancy. When you feel hard stuck,
+or tooling/workflow leaves you confused, or anomalies happen, tell me promptly
+what happened, what is unclear, and probably a concrete improvement of the
+workflow/tooling that would help.
 
 ## Reading CEX and CTI waveforms
 
@@ -109,3 +127,8 @@ end
 ```
 Use this when the index is genuinely unconstrained and in range.
 <!-- vim: set ts=2 sw=2 sts=2 noet: -->
+END OF ORIGINAL WORKFLOW
+
+In this ablation I am testing how well agent does WITHOUT the CTI feature.
+Therefore, DO NOT call `ric3 select` or read CTI waveform. `cillvcd` is reserved
+strictly for reading CEX from BMC only.

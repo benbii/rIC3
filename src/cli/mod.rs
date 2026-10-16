@@ -169,12 +169,15 @@ mod tests {
     #[test]
     fn cill_accepts_commands_with_or_without_project_directory() {
         for path in [None, Some("project with spaces")] {
-            for command in ["check", "select", "abort"] {
+            for command in ["check", "select", "abort", "set-ind-depth"] {
                 let mut args = vec!["ric3", "cill"];
                 args.extend(path);
                 args.push(command);
                 if command == "select" {
                     args.push("7");
+                }
+                if command == "set-ind-depth" {
+                    args.push("5");
                 }
                 let cli = Cli::try_parse_from(args).unwrap();
                 let Commands::Cill { path: parsed, cmd } = cli.command else {
@@ -186,6 +189,7 @@ mod tests {
                     ("check", CIllCommands::Check)
                         | ("select", CIllCommands::Select { id: 7 })
                         | ("abort", CIllCommands::Abort)
+                        | ("set-ind-depth", CIllCommands::SetIndDepth { num: 5 })
                 ));
             }
         }

@@ -59,6 +59,11 @@ impl Ric3Proj {
         Ok(Self { path })
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_path(path: PathBuf) -> Self {
+        Self { path }
+    }
+
     pub fn path(&self, join: impl AsRef<Path>) -> PathBuf {
         self.path.join(join.as_ref())
     }

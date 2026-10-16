@@ -261,6 +261,21 @@ impl IC3 {
         }
     }
 
+    /// Already-established forbidden cubes in original variable space, without
+    /// additional SAT queries. Includes a completed fixed-point invariant when
+    /// present; validity is relative to this engine's transition constraints.
+    pub fn established_invariant(&self) -> Vec<LitVec> {
+        let restore =
+            |lemma: &frame::FrameLemma| lemma.as_litvec().map_var(|v| self.rst.restore_var(v));
+        let mut invariants: Vec<_> = self.frame.inf.iter().map(restore).collect();
+        if let Some(fixed_point) = self.frame.iter().position(|frame| frame.is_empty()) {
+            for frame in self.frame.iter().skip(fixed_point) {
+                invariants.extend(frame.iter().map(restore));
+            }
+        }
+        invariants
+    }
+
     pub fn invariant(&self) -> Vec<LitVec> {
         self.inner_invariant()
             .iter()
@@ -408,5 +423,70 @@ impl Engine for IC3 {
 
     fn get_stop_ctrl(&self) -> Arc<AtomicBool> {
         self.stop_ctrl.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lemma(lit: Lit) -> frame::FrameLemma {
+        frame::FrameLemma::new(LitOrdVec::new(LitVec::from(lit)), None, None)
+    }
+
+    fn engine_with_candidates() -> (IC3, [Lit; 3]) {
+        let mut ts = Transys::new();
+        let a = ts.new_var();
+        let b = ts.new_var();
+        let guard = ts.new_var();
+        ts.add_latch(a, Some(Lit::constant(false)), b.lit());
+        ts.add_latch(b, Some(Lit::constant(false)), a.lit());
+        ts.add_latch(guard, Some(Lit::constant(false)), guard.lit());
+        ts.bad.push(a.lit());
+        let mut cfg = IC3Config::default();
+        cfg.preproc.preproc = false;
+        let mut ic3 = IC3::new(cfg, ts, VarSymbols::default());
+        // Nonempty finite frames model a run which has not reached a fixed
+        // point. The last-frame clauses !a and !b support each other.
+        for _ in 0..2 {
+            let mut frame = Frame::new();
+            frame.extend([lemma(a.lit()), lemma(b.lit())]);
+            ic3.frame.push(frame);
+        }
+        ic3.frame.inf.push(lemma(guard.lit()));
+        (ic3, [a.lit(), b.lit(), guard.lit()])
+    }
+
+    #[test]
+    fn established_snapshot_excludes_candidates_but_full_extraction_keeps_them() {
+        let (ic3, [a, b, guard]) = engine_with_candidates();
+        let before = ic3.inf_solver.statistic().num_solve;
+        assert_eq!(ic3.established_invariant(), vec![LitVec::from(guard)]);
+        assert_eq!(ic3.inf_solver.statistic().num_solve, before);
+        assert_eq!(
+            ic3.invariant(),
+            vec![LitVec::from(guard), LitVec::from(a), LitVec::from(b)]
+        );
+        assert_eq!(ic3.frame.inf.len(), 1);
+    }
+
+    #[test]
+    fn established_snapshot_restores_completed_fixed_point_suffix() {
+        let (mut ic3, [a, b, guard]) = engine_with_candidates();
+        ic3.frame.insert(1, Frame::new());
+        // Exercise a nonidentity variable map, keeping literal polarity intact.
+        ic3.rst.map_var(&|v| {
+            if v == a.var() {
+                b.var()
+            } else if v == b.var() {
+                a.var()
+            } else {
+                v
+            }
+        });
+        ic3.frame.last_mut().unwrap()[1] = lemma(!b);
+        let expected = vec![LitVec::from(guard), LitVec::from(b), LitVec::from(!a)];
+        assert_eq!(ic3.established_invariant(), expected);
+        assert_eq!(ic3.invariant(), expected);
     }
 }

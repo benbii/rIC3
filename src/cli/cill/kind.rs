@@ -17,12 +17,13 @@ pub struct CIllKindPreparation {
 }
 
 impl CIllKindPreparation {
-    pub fn new(ts: Transys, local_cst: Arc<LitVvec>) -> Self {
+    pub fn new(ts: Transys, local_cst: Arc<LitVvec>, ind_depth: usize) -> Self {
+        assert!(ind_depth > 0);
         let rst = Restore::new(&ts);
         assert!(!ts.has_gate_init());
         let mut uts = TransysUnroll::new(&ts);
         uts.enable_simple_path();
-        uts.unroll_to(3);
+        uts.unroll_to(ind_depth);
         Self {
             uts,
             local_cst,
@@ -47,10 +48,11 @@ impl CIllKind {
         ts: Transys,
         local_cst: Arc<LitVvec>,
         wit_assume: Option<BlWitness>,
+        ind_depth: usize,
     ) -> Self {
         Self::from_prepared(
             prop,
-            Arc::new(CIllKindPreparation::new(ts, local_cst)),
+            Arc::new(CIllKindPreparation::new(ts, local_cst, ind_depth)),
             wit_assume,
         )
     }
@@ -118,7 +120,7 @@ impl CIllKind {
 
 impl Engine for CIllKind {
     fn check(&mut self) -> McResult {
-        let k = 3;
+        let k = self.prepared.uts.num_unroll;
         self.load_trans_to(k);
         self.load_witness_assume();
         self.load_bad_to(k - 1);
@@ -289,7 +291,7 @@ mod tests {
         ts.bad.push(latch[3]);
         let relation = Arc::clone(&ts.rel);
 
-        let mut kind = CIllKind::new(0, ts.clone(), Arc::new(LitVvec::new()), None);
+        let mut kind = CIllKind::new(0, ts.clone(), Arc::new(LitVvec::new()), None, 3);
         assert!(Arc::ptr_eq(&relation, &kind.prepared.uts.ts.rel));
         assert!(matches!(kind.check(), McResult::Unknown(Some(3))));
         let witness = kind.witness().into_bl().unwrap();
@@ -297,7 +299,7 @@ mod tests {
 
         let invariants = Arc::new(LitVvec::from_iter([LitVec::from(latch[0])]));
         let weak = Arc::downgrade(&invariants);
-        let mut blocked = CIllKind::new(0, ts, Arc::clone(&invariants), None);
+        let mut blocked = CIllKind::new(0, ts, Arc::clone(&invariants), None, 3);
         assert!(Arc::ptr_eq(&invariants, &blocked.prepared.local_cst));
         assert!(blocked.check().is_safe());
         drop((blocked, invariants));
@@ -318,6 +320,7 @@ mod tests {
         let prepared = Arc::new(CIllKindPreparation::new(
             ts.clone(),
             Arc::new(LitVvec::new()),
+            3,
         ));
         let weak = Arc::downgrade(&prepared);
         let mut proved = CIllKind::from_prepared(0, Arc::clone(&prepared), None);
@@ -339,12 +342,44 @@ mod tests {
         let mut replay = CIllKind::from_prepared(1, Arc::clone(&prepared), Some(witness.clone()));
         assert!(matches!(replay.check(), McResult::Unknown(Some(3))));
         let invariants = Arc::new(LitVvec::from_iter([LitVec::from(latch[0])]));
-        let mut blocked = CIllKind::new(1, ts, invariants, Some(witness));
+        let mut blocked = CIllKind::new(1, ts, invariants, Some(witness), 3);
         assert!(blocked.check().is_safe());
 
         drop((prepared, unproved));
         assert!(weak.upgrade().is_some());
         drop(replay);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn induction_depth_controls_unrolling_and_witness_length() {
+        let mut ts = Transys::new();
+        let mut latch = Vec::new();
+        for _ in 0..6 {
+            let var = ts.new_var();
+            let next = latch.last().copied().unwrap_or(Lit::constant(false));
+            ts.add_latch(var, Some(Lit::constant(false)), next);
+            latch.push(var.lit());
+        }
+        ts.bad.push(latch[5]);
+
+        for depth in [1, 3, 5] {
+            let mut kind = CIllKind::new(0, ts.clone(), Arc::new(LitVvec::new()), None, depth);
+            assert!(matches!(kind.check(), McResult::Unknown(Some(k)) if k == depth));
+            let witness = kind.witness().into_bl().unwrap();
+            assert_eq!(witness.len(), depth + 1);
+
+            let mut replay = CIllKind::new(
+                0,
+                ts.clone(),
+                Arc::new(LitVvec::new()),
+                Some(witness),
+                depth,
+            );
+            assert!(matches!(replay.check(), McResult::Unknown(Some(k)) if k == depth));
+        }
+
+        let mut kind = CIllKind::new(0, ts, Arc::new(LitVvec::new()), None, 6);
+        assert!(kind.check().is_safe());
     }
 }
