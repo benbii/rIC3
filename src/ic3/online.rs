@@ -1,4 +1,4 @@
-use crate::ic3::{mic::DropVarParameter, proofoblig::Po};
+use crate::ic3::{mic::DropVarParam, proofoblig::Po};
 use nalgebra::{SMatrix, SVector};
 use rand::{RngExt, rngs::SmallRng};
 
@@ -31,7 +31,7 @@ impl OnlineCtg {
         &self,
         context: &[f64; INPUT_DIM],
         rng: &mut SmallRng,
-    ) -> (DropVarParameter, usize) {
+    ) -> (DropVarParam, usize) {
         let context = SVector::from_column_slice(context);
         let action = if rng.random::<f64>() < EPSILON {
             (rng.random::<u64>() as usize) % ACTIONS
@@ -47,10 +47,10 @@ impl OnlineCtg {
             action
         };
         let parameter = match action {
-            0 => DropVarParameter::default(),
-            1 => DropVarParameter::new(1, 3),
-            2 => DropVarParameter::new(2, 5),
-            3 => DropVarParameter::new(8, 4),
+            0 => (0, 0, 0),
+            1 => (1, 3, 1),
+            2 => (2, 5, 1),
+            3 => (8, 4, 1),
             _ => unreachable!(),
         };
         (parameter, action)

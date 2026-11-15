@@ -1,7 +1,9 @@
 use crate::{
     config::EngineConfig,
     gipsat::DagCnfSolver,
-    ic3::{localabs::LocalAbs, mab::CtgMab, online::OnlineCtg, predprop::PredProp},
+    ic3::{
+        localabs::LocalAbs, mab::CtgMab, mic::DropVarParam, online::OnlineCtg, predprop::PredProp,
+    },
     transys::{Transys, certify::Restore, lift::TsLift, unroll::TransysUnroll},
 };
 use activity::Activity;
@@ -52,6 +54,12 @@ pub struct IC3Config {
     /// ctg limit
     #[arg(long = "ctg-limit", default_value_t = 1)]
     pub ctg_limit: usize,
+    /// CTG generalization depth (0 uses plain generalization)
+    #[arg(long = "ctg-level", default_value_t = 1)]
+    pub ctg_level: usize,
+    /// Disable predecessor intersection after a failed literal-removal search
+    #[arg(long = "no-intersection", action = ArgAction::SetFalse)]
+    pub intersection: bool,
     /// counterexample to propagation
     #[arg(long = "ctp", default_value_t = false)]
     pub ctp: bool,
@@ -104,7 +112,8 @@ pub struct IC3 {
     online_nn: Option<OnlineCtg>,
     rng: SmallRng,
     time_limit: u64,
-    default_mic: mic::DropVarParameter,
+    default_mic: DropVarParam,
+    intersection: bool,
     inn: bool,
     abs_cst: bool,
     abs_trans: bool,
@@ -171,9 +180,13 @@ impl IC3 {
         let localabs_ts =
             (predprop.is_some() && (cfg.abs_cst || cfg.abs_trans)).then(|| Arc::new((*ts).clone()));
 
+        // Seed SAT phases separately so --rseed reaches the frame solvers
+        // without consuming the literal-order RNG stream.
+        let mut solver_rng = SmallRng::seed_from_u64(cfg.rseed ^ u64::from_le_bytes(*b"IC3-SAT\0"));
         let mut base_cex = None;
         if predprop.is_some() {
             let mut slv = ts.new_solver();
+            slv.rng = SmallRng::from_rng(&mut solver_rng);
             for init in ts.inits() {
                 slv.add_perma_clause(&init);
             }
@@ -200,12 +213,14 @@ impl IC3 {
 
         let mut solvers = Vec::new();
         let mut inf_solver = ts.new_solver();
+        inf_solver.rng = SmallRng::from_rng(&mut solver_rng);
         let mut obligations = Poq::new();
         let frames = if let Some(po) = base_cex {
             obligations.add(po);
             Frames::new(&ts)
         } else {
             let mut solver = ts.new_solver();
+            solver.rng = SmallRng::from_rng(&mut solver_rng);
             let mut frame = Frame::new();
             for init in ts.inits() {
                 let lemma = LitOrdVec::new(!init);
@@ -262,10 +277,11 @@ impl IC3 {
             rng,
             time_limit: cfg.time_limit,
             default_mic: if cfg.ctg {
-                mic::DropVarParameter::new(cfg.ctg_limit, cfg.ctg_max)
+                (cfg.ctg_limit, cfg.ctg_max, cfg.ctg_level)
             } else {
-                Default::default()
+                (0, 0, 0)
             },
+            intersection: cfg.intersection,
             inn: cfg.inn,
             abs_cst: cfg.abs_cst,
             abs_trans: cfg.abs_trans,
@@ -282,6 +298,41 @@ impl IC3 {
 mod tests {
     use super::*;
     use crate::{DagCnf, Engine, McResult};
+    use rand::RngExt;
+
+    #[test]
+    fn frame_sat_rngs_follow_rseed_and_are_separate_from_literal_order() {
+        let mut streams = Vec::new();
+        for seed in [0, 0, 1, 1] {
+            let mut ts = Transys::new();
+            let latch = ts.new_var();
+            let iv = ts.new_var();
+            ts.next.reserve(iv);
+            ts.add_latch(latch, Some(Lit::constant(false)), latch.lit());
+            ts.bad = LitVec::from(latch.lit());
+            let rst = Restore::new(&ts);
+            let cfg = IC3Config {
+                rseed: seed,
+                ..IC3Config::default()
+            };
+            let mut ic3 = IC3::new(cfg, ts.clone_deep(), ts, rst);
+            streams.push([
+                ic3.rng.random::<[u64; 4]>(),
+                ic3.solvers[0].rng.random::<[u64; 4]>(),
+                ic3.inf_solver.rng.random::<[u64; 4]>(),
+            ]);
+        }
+        assert_eq!(streams[0], streams[1]);
+        assert_eq!(streams[2], streams[3]);
+        for stream in 0..3 {
+            assert_ne!(streams[0][stream], streams[2][stream]);
+        }
+        for streams in streams {
+            assert_ne!(streams[0], streams[1]);
+            assert_ne!(streams[0], streams[2]);
+            assert_ne!(streams[1], streams[2]);
+        }
+    }
 
     #[test]
     fn inn_abstraction_checks_initial_gate_correlations_before_refinement() {

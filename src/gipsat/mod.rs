@@ -71,6 +71,7 @@ impl DagCnfSolver {
             constrain_act,
             num_solve: 0,
             trivial_unsat: false,
+            // seed_from_u64 mixes zero into a nonzero RNG state.
             rng: SmallRng::seed_from_u64(0),
             use_phase_saving: true,
         };

@@ -5,10 +5,6 @@ before **using** it. The goal is to make the solver architecture, the useful
 command-line knobs, and the local naming conventions explicit enough that one
 at least vaguely knows what it is doing.
 
-The current checkout is a Rust hardware model checker for AIGER and BTOR/BTOR2
-inputs. The bit-level path is the main path. RLive and the word-level engines
-exist, but are immature.
-
 ## Repository Map
 
 - `src/main.rs`: CLI entry point. Defines `check` and `preprocess`.
@@ -25,6 +21,8 @@ exist, but are immature.
 - `src/rlive/`, `src/wlbmc.rs`, `src/wlkind.rs`, `src/wltransys/`: available but not the normal path for this guide.
 - `tools/run-ric3.py`: benchmark & portfolio runner.
 - `ric3` rust binary provides primitive solver commands, not proof orchestration. Portfolio runs are script-driven through `./tools`, especially `tools/run-ric3.py`.
+The bit-level path is the main path. RLive and the word-level engines
+exist, but are immature.
 
 ## Command Shape
 
@@ -137,6 +135,8 @@ The implementation is not a toy PDR. Most of the performance is in the choices m
 - `--no-ctg`: disable counterexample-to-generalization, which is enabled by default.
 - `--ctg-max <usize>`: maximum CTG retries before shrinking by the current SAT model. Default 3.
 - `--ctg-limit <usize>`: recursive blocking budget for CTG. Default 1.
+- `--ctg-level <usize>`: static CTG generalization depth. Default 1; 0 uses plain generalization, and higher values enable CTG inside nested MIC calls. Adaptive selectors use their own levels.
+- `--no-intersection`: disable predecessor intersection in plain and CTG generalization. CTG blocking attempts still run before giving up on a literal drop. Intersection is enabled by default.
 - `--dynamic`: simple activity-based dynamic EXCTG/CTG parameter selection. Default false.
 - `--mab`: fixed 7-feature/7-arm LinUCB multi-armed-bandit parameter selection. Its exploration and regularization parameters are frozen at 1.0 and 0.1. Default false.
 - `--online-nn`: fixed 7-input, 16-hidden, 4-output online CTG selector with learning rate 0.05, epsilon 0.1, and L2 regularization 0.001. Default false.
@@ -155,7 +155,7 @@ Important incompatibilities enforced by `IC3::new`:
 - All three adaptive modes require `--no-drop-po` because dropping is enabled by default.
 - `--inn` cannot be combined with `--guard-domain`.
 
-### Counterexample to Generalization, CTG `src/ic3/mic.rs`
+### Generalization `src/ic3/mic.rs`
 
 ```sh
 --no-ctg # disable CTG
@@ -171,28 +171,15 @@ ric3 check model.btor ic3 --ctg-max 5 --ctg-limit 15 --no-drop-po # aggressive
 CTG is used inside MIC, not as a separate outer loop. When MIC tries to drop a literal from a blocked cube, the resulting smaller cube may fail the relative-induction query. The SAT model for that failure is a counterexample to the proposed generalization. If that counterexample is itself blockable at a lower frame, the literal drop can still be accepted after recursively blocking the CTG.  
 Implementation details:
 
-- MIC is represented by `DropVarParameter { limit, max }`.
-- Default CTG maps to `DropVarParameter::new(ctg_limit, ctg_max)`.
-- `(limit, max) == (0, 0)` uses plain `down`: test the dropped cube directly, shrink by the SAT model/core, and remember failed counterexamples.
-- Any nonzero parameter uses `ctg_down`: if a dropped cube is not blocked, get the predecessor/model and try `trivial_block(frame - 1, model, ..., limit)`. Lemmas learned by this recursive blocker use plain `down`.
+- MIC parameters use `DropVarParam`, a `(limit, max, level)` tuple.
+- `level == 0` uses plain `down`: test the dropped cube directly, shrink by the SAT model/core, and remember failed counterexamples.
+- `level > 0` uses `ctg_down`: if a dropped cube is not blocked, get the predecessor/model and try `trivial_block(frame - 1, model, ..., (limit, max, level - 1))`. Nested MIC uses the decremented level, so the default level 1 uses plain `down` inside the recursive blocker.
+- `--no-intersection` stops either path before intersecting a failed candidate with its predecessor; CTG may still block the predecessor and retry first.
 - `ctg-max` limits consecutive CTG recursive attempts before accepting the current SAT model as evidence for keeping literals.
 - `ctg-limit` is the budget passed to recursive `trivial_block_rec`.
 
-Good cases:
-- Safe instances where many failed literal drops are caused by states that are reachable in the SAT abstraction but blockable in earlier frames.
-- Proofs needing short lemmas; CTG spends SAT work to avoid bloated clauses.
-- Runs with `--no-drop-po`, where the solver is allowed to keep working through hard obligations rather than dropping them.
+### Dynamic generation `src/ic3/mab.rs`
 
-Bad cases:
-- Shallow unsafe instances. CTG may spend time polishing lemmas when BMC-like search would already find the bug.
-- Instances with genuinely reachable CTGs. Recursive blocking fails and the extra calls are pure overhead.
-- Very small models where default IC3 already finds an invariant quickly.
-
-### Extended CTG and dynamic EXCTG generation `src/ic3/mab.rs`
-
-There is no separate `--exctg` flag. Extended CTG behavior is expressed by
-choosing stronger `DropVarParameter` settings, either statically with
-`--ctg-max/--ctg-limit` or dynamically with `--dynamic` or `--mab`. Ex:
 ```sh
 ric3 check model.aig ic3 --dynamic --no-drop-po # simple dynamic mode
 ric3 check model.aig ic3 --mab --no-drop-po # MAB mode
@@ -217,13 +204,6 @@ relative depth, frame saturation, activity, bias]`. The arms include:
 
 The reward favors smaller generalized cubes, successful pushes to later frames, frontier pushes, and single-literal lemmas. It penalizes unpushable clauses and over-generalization that shrinks hard but fails to push.
 
-Good cases:
-- Long-running safe instances with enough obligations for learning to pay off.
-- Heterogeneous benchmark sets where a single CTG setting is not robust.
-
-Bad cases:
-- Short runs, shallow bugs, and tiny models.
-
 ### Counterexample to Propagation, CTP `src/ic3/propagate.rs`
 
 CLI: `--ctp` Default false.
@@ -237,15 +217,6 @@ Implementation details:
 - If the CTP state is not initial and is inductive at the previous frame, IC3 extracts a core, runs MIC with default/no CTG parameters, adds the lemma, and retries.
 - The loop tries up to 3 CTP rounds per lemma.
 
-Good cases:
-- Proofs where blocking succeeds but propagation stalls on a small number of missing lemmas.
-- Internal-signal runs. The benchmark runner has a practical recipe `--inn --ctp`.
-- Cases where frontier lemmas are almost inductive but need local strengthening.
-
-Bad cases:
-- Runs where propagation is not the bottleneck.
-- Large frames with many lemmas, where failed propagation already costs enough.
-
 ### Internal Signal IC3 `src/ic3/mod.rs`, `src/transys/unroll.rs`
 
 CLI: `--inn` Default false.
@@ -258,19 +229,12 @@ retains the next-state predicate mapping. Why it helps:
 - Internal combinational signals can expose useful cut points in the transition relation.
 - Lemmas over these cut points can be shorter or easier to propagate.
 
-Good cases:
-- Deep combinational logic between flops.
-- Designs where the useful invariant is naturally about decoded/control/internal wires.
-- Bit-level HWMCC-style instances where state-only lemmas are weak.
-
-Bad cases:
-- Models where adding internal signals explodes the state space more than it helps.
-
 ### Local Abstraction `src/ic3/localabs.rs`
 
 CLI: `--abs-cst --abs-trans` Default both false.
 
 Local abstraction is used to validate and refine potential counterexamples in an abstracted transition system. It starts with a refinement set containing constants and bad variables. Depending on flags, constraints and transition connections are made optional with activation variables.
+`--abc-*` are extremely seed/RNG dependent.
 
 Modes:
 - `--abs-cst`: constraints are abstractable. The abstraction may omit constraints until a spurious witness forces refinement.
@@ -299,13 +263,6 @@ Enabled by default; `--no-drop-po` disables it.
 
 Each proof obligation has an activity score. It increments when the obligation is revisited and decays when the obligation is pushed to later frames. With dropping enabled and activity above 20, the main loop drops the obligation instead of continuing to chase that branch.
 
-Good cases:
-- Portfolio-style runs where escaping a pathological obligation chain is worth it.
-- Instances with many alternative bad states, where the frontier can rediscover useful work later.
-
-Bad cases:
-- Cases where a dropped branch is exactly the one that would have yielded the decisive lemma.
-
 ### Predicate Property `src/ic3/predprop.rs`
 
 CLI: `--pred-prop` Default false.
@@ -319,14 +276,6 @@ Implementation notes:
 - If base is safe, the main transition system gets `!bad` as a constraint and IC3 searches predecessors instead of direct bad states.
 - When frames extend, the predicate-property solver is rebuilt with infinity-frame lemmas.
 
-Good cases:
-- Cases where direct bad-state queries are too broad and predecessor queries are more informative.
-- Designs with bad properties that are easy to hit syntactically but hard to lift well.
-- Some multi-property/local-property experiments.
-
-Bad cases:
-- Simple bad states where direct `get_bad` is already cheap.
-
 ### Finding Parent Lemma `src/ic3/mic.rs`, `src/ic3/frame.rs`
 
 Enabled by default; `--no-parent-lemma` disables it.
@@ -339,14 +288,6 @@ parent lemma. Why it helps:
 - IC3 often learns families of similar lemmas across adjacent frames.
 - Generalizing toward a parent can produce clauses that push better.
 - It complements CTP: CTP learns missing propagation-side lemmas, while parent-lemma guidance shapes blocking-side MIC toward lemmas that already have a propagation history.
-
-Good cases:
-- Proofs with repeated, layered lemma families.
-- Runs with many similar obligations across frames.
-- Default safe-proof workloads.
-
-Bad cases:
-- Rare cases where parent resemblance over-biases MIC away from a smaller unrelated lemma.
 
 ### Miscellaneous IC3 Notes
 
@@ -522,6 +463,7 @@ Portfolio-style benchmark are run by the scripts in `./tools`.
 `tools/run-ric3.py` expands presets such as `all-portfolio`,
 `ic3Only-portfolio`, `ctgDuel-portfolio`, and `kind-portfolio` into groups of
 `ric3 check ...` commands that can run concurrently under `tools/batchrunner`.
+Custom preset files contain solver arguments after `check TESTCASE`.
 
 `--preproc-file-fmt 'TESTCASE.preproc'` adds `--preproc-file <model-path>.preproc`
 to each ric3 command before its engine subcommand. The suffix is appended to
@@ -532,38 +474,11 @@ In distributed mode (`-a ADDR -p PORT`), solver, testcase, and cache paths must
 be accessible on every worker.
 
 ```sh
-tools/run-ric3.py -i /cases -m preproc -s /bin/ric3 --preproc-file-fmt TESTCASE.preproc
-tools/run-ric3.py -i /cases -m all-portfolio -s /bin/ric3 --preproc-file-fmt TESTCASE.preproc
-```
-
-Custom preset files contain solver arguments after `check TESTCASE`; update any
-old `--flag=false` spellings to the new `--no-*` options before a cluster run.
-
-```sh
 # Compile the portfolio runner first
 cc -O2 -pthread tools/batchrunner.c tools/batchrunner-main.c \
   -o tools/batchrunner -lnuma
-# Default IC3:
-ric3 check model.aig ic3
-# Trivial preprocessing only and no CTG:
-ric3 check model.aig --no-scorr --no-frts ic3 --no-ctg --no-drop-po
-# Aggressive static CTG:
-ric3 check model.aig ic3 --ctg-max 5 --ctg-limit 15 --no-drop-po
-# Dynamic EXCTG:
-ric3 check model.aig ic3 --dynamic --no-drop-po
-# MAB EXCTG:
-ric3 check model.aig ic3 --mab --no-drop-po
-# Fixed online NN CTG selection:
-ric3 check model.aig ic3 --online-nn --no-drop-po
-# Internal signals plus propagation repair:
-ric3 check model.aig ic3 --inn --ctp
-# Local abstraction:
-ric3 check model.aig ic3 --abs-cst
-ric3 check model.aig ic3 --abs-cst --abs-trans
-# K-induction with simple path:
-ric3 check model.aig kind --simple-path
-# Shallow bug hunting:
-ric3 check model.aig bmc
+tools/run-ric3.py -i /cases -m preproc -s /bin/ric3 --preproc-file-fmt TESTCASE.preproc
+tools/run-ric3.py -i /cases -m all-portfolio -s /bin/ric3 --preproc-file-fmt TESTCASE.preproc
 ```
 
 ## Danger Zones

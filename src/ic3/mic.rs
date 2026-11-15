@@ -4,22 +4,9 @@ use crate::RseedSet as HashSet;
 use logicrs::{Lit, LitOrdVec, LitVec};
 use rand::{RngExt, seq::SliceRandom};
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct DropVarParameter {
-    limit: usize,
-    max: usize,
-}
-
-impl DropVarParameter {
-    #[inline]
-    pub const fn new(limit: usize, max: usize) -> Self {
-        Self { limit, max }
-    }
-
-    fn is_ctg(self) -> bool {
-        self.limit != 0 || self.max != 0
-    }
-}
+/// (recursive blocking budget, max immediate CTG retries, generalization level).
+/// Level 0 selects plain generalization.
+pub(super) type DropVarParam = (usize, usize, usize);
 
 /// `dcs_solve` replaces the final dummy with its fresh activation literal and
 /// `simplify_clause` may compact the prefix.  Restore the reusable guarded
@@ -36,14 +23,14 @@ impl IC3 {
         frame: usize,
         lemma: LitVec,
         constraint: &mut LitVec,
-        limit: usize,
+        dvp: DropVarParam,
     ) -> bool {
-        let mut limit = limit;
-        // if constraint is empty, the entire transys is unsat.
+        let mut limit = dvp.0;
+        // if constraint is empty, the entire transys is unsat;
         // making constraint = [!act] will naturally trigger the unsat flow
         constraint.sort();
         constraint.push(Lit::default());
-        self.trivial_block_rec(frame, lemma, constraint, &mut limit)
+        self.trivial_block_rec(frame, lemma, constraint, &mut limit, dvp)
     }
 
     fn trivial_block_rec(
@@ -52,6 +39,7 @@ impl IC3 {
         lemma: LitVec,
         constraint: &[Lit],
         limit: &mut usize,
+        dvp: DropVarParam,
     ) -> bool {
         if frame == 0 {
             return false;
@@ -96,12 +84,7 @@ impl IC3 {
             let core = core.then(|| inductive_core(slv, &self.ts, &ordcube).unwrap());
 
             if let Some(mut mic) = core {
-                mic = self.mic(
-                    frame,
-                    mic,
-                    &mut local_constraint,
-                    DropVarParameter::default(),
-                );
+                mic = self.mic(frame, mic, &mut local_constraint, dvp);
                 let (frame, mic) = self.push_lemma(frame, mic);
                 self.add_lemma(frame - 1, mic, false, None);
                 return true;
@@ -110,7 +93,7 @@ impl IC3 {
                 return false;
             }
             let model = self.get_pred(frame, &assump[1..], false).0;
-            if !self.trivial_block_rec(frame - 1, model, constraint, limit) {
+            if !self.trivial_block_rec(frame - 1, model, constraint, limit, dvp) {
                 return false;
             }
         }
@@ -177,6 +160,9 @@ impl IC3 {
                 return Some(inductive_core(slv, ts, &ordcube).unwrap());
             }
 
+            if !self.intersection {
+                return None;
+            }
             let mut ret = false;
             let mut cube_new = LitVec::new();
             for lit in cube {
@@ -219,7 +205,7 @@ impl IC3 {
         cube: &LitVec,
         keep: &HashSet<Lit>,
         full: &LitVec,
-        parameter: DropVarParameter,
+        dvp: DropVarParam,
     ) -> Option<LitVec> {
         let mut cube = cube.clone();
         let full = !full;
@@ -275,13 +261,17 @@ impl IC3 {
 
             let (model, _) = self.get_pred(frame, &assump[1..], false);
             let cex_set: HashSet<Lit> = HashSet::from_iter(model.iter().cloned());
-            if ctg < parameter.max
+            let sub = (dvp.0, dvp.1, dvp.2 - 1);
+            if ctg < dvp.1
                 && frame > 1
                 && !self.ts.cube_subsume_init(&model)
-                && self.trivial_block(frame - 1, model, &mut full.clone(), parameter.limit)
+                && self.trivial_block(frame - 1, model, &mut full.clone(), sub)
             {
                 ctg += 1;
                 continue;
+            }
+            if !self.intersection {
+                return None;
             }
             ctg = 0;
             let mut cube_new = LitVec::new();
@@ -301,10 +291,9 @@ impl IC3 {
         frame: usize,
         mut cube: LitVec,
         constraint: &mut LitVec,
-        parameter: DropVarParameter,
+        dvp: DropVarParam,
     ) -> LitVec {
-        let ctg = parameter.is_ctg();
-        if !ctg {
+        if dvp.2 == 0 {
             self.solvers[frame - 1].set_domain(
                 self.ts
                     .lits_next(&cube)
@@ -335,10 +324,10 @@ impl IC3 {
             }
             let mut removed_cube = cube.clone();
             removed_cube.remove(i);
-            let mic = if ctg {
-                self.ctg_down(frame, &removed_cube, &keep, &cube, parameter)
-            } else {
+            let mic = if dvp.2 == 0 {
                 self.down(frame, &removed_cube, &keep, &cube, constraint, &mut cex)
+            } else {
+                self.ctg_down(frame, &removed_cube, &keep, &cube, dvp)
             };
             if let Some(mut new_cube) = mic {
                 new_cube = cube
@@ -354,7 +343,7 @@ impl IC3 {
                     debug_assert!(!cube[..=i].contains(&new_cube[new_i]));
                 }
                 (cube, i) = (new_cube, new_i);
-                if !ctg {
+                if dvp.2 == 0 {
                     self.solvers[frame - 1].unset_domain();
                     self.solvers[frame - 1].set_domain(
                         self.ts
@@ -370,10 +359,88 @@ impl IC3 {
                 i += 1;
             }
         }
-        if !ctg {
+        if dvp.2 == 0 {
             self.solvers[frame - 1].unset_domain();
         }
         self.activity.bump_cube_activity(&cube);
         cube
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::EngineConfig,
+        ic3::{IC3Config, frame::Frame},
+        transys::{Transys, certify::Restore},
+    };
+    use clap::Parser;
+
+    #[test]
+    fn intersection_switch_preserves_ctg_blocking_and_inductive_cores() {
+        let defaults = IC3Config::default();
+        assert!(defaults.intersection);
+        assert_eq!(defaults.ctg_level, 1);
+        for level in 0..=2 {
+            for intersection in [false, true] {
+                for block_ctg in [false, true] {
+                    let mut args = vec![
+                        "ric3".to_owned(),
+                        "ic3".to_owned(),
+                        "--ctg-level".to_owned(),
+                        level.to_string(),
+                    ];
+                    if !intersection {
+                        args.push("--no-intersection".to_owned());
+                    }
+                    let cfg = EngineConfig::parse_from(args).into_ic3().unwrap();
+                    let mut ts = Transys::new();
+                    let a = ts.new_var();
+                    let b = ts.new_var();
+                    let c = ts.new_var();
+                    let iv = ts.new_var();
+                    ts.next.reserve(iv);
+                    ts.add_latch(a, Some(Lit::constant(false)), a.lit());
+                    ts.add_latch(b, Some(Lit::constant(false)), Lit::constant(true));
+                    ts.add_latch(c, Some(Lit::constant(false)), Lit::constant(false));
+                    ts.bad = LitVec::from(c.lit());
+                    let rst = Restore::new(&ts);
+                    let mut ic3 = IC3::new(cfg, ts.clone_deep(), ts, rst);
+                    for _ in 0..2 {
+                        ic3.solvers.push(ic3.inf_solver.clone());
+                        ic3.frame.push(Frame::new());
+                    }
+
+                    // {a, !b} reaches {a, b}. Intersection can shrink the
+                    // candidate to inductive {a}; CTG can instead block the
+                    // unreachable predecessor using the initial frame.
+                    let cube = LitVec::from([a.lit(), b.lit()]);
+                    let full = LitVec::from([a.lit(), b.lit(), c.lit()]);
+                    let keep = HashSet::from_iter([a.lit()]);
+                    let result = if level == 0 {
+                        ic3.solvers[1].set_domain(
+                            ic3.ts
+                                .lits_next(&full)
+                                .into_iter()
+                                .chain(full.iter().copied()),
+                            &[],
+                        );
+                        let result =
+                            ic3.down(2, &cube, &keep, &full, &mut LitVec::new(), &mut Vec::new());
+                        ic3.solvers[1].unset_domain();
+                        result
+                    } else {
+                        ic3.ctg_down(2, &cube, &keep, &full, (1, usize::from(block_ctg), level))
+                    };
+                    let expected =
+                        (intersection || (level > 0 && block_ctg)).then(|| LitVec::from(a.lit()));
+                    assert_eq!(
+                        result, expected,
+                        "level={level}, intersection={intersection}, block_ctg={block_ctg}"
+                    );
+                }
+            }
+        }
     }
 }

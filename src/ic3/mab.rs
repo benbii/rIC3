@@ -1,4 +1,4 @@
-use crate::ic3::{frame::Frames, mic::DropVarParameter, proofoblig::Po};
+use crate::ic3::{frame::Frames, mic::DropVarParam, proofoblig::Po};
 use log::{trace, warn};
 use nalgebra::{SMatrix, SVector};
 
@@ -11,12 +11,12 @@ const BALANCED_ARM: usize = 0;
 const AGGRESSIVE_ARM: usize = 1;
 const CONSERVATIVE_ARM: usize = 2;
 const NUM_DYNAMIC_ARMS: usize = 3;
-/// Static arms: fixed (limit, max) configurations of DropVarParameter.
-const FIXED_ARM_CONFIGS: [DropVarParameter; 4] = [
-    DropVarParameter::new(0, 0), // basic: no CTG
-    DropVarParameter::new(1, 3), // conservative CTG
-    DropVarParameter::new(2, 5), // balanced CTG
-    DropVarParameter::new(8, 4), // aggressive deep CTG
+/// Static arms: fixed (limit, max, level) configurations of DropVarParam.
+const FIXED_ARM_CONFIGS: [DropVarParam; 4] = [
+    (0, 0, 0), // basic: no CTG
+    (1, 3, 1), // conservative CTG
+    (2, 5, 1), // balanced CTG
+    (8, 4, 1), // aggressive deep CTG
 ];
 const NUM_ARMS: usize = NUM_DYNAMIC_ARMS + FIXED_ARM_CONFIGS.len();
 
@@ -38,46 +38,47 @@ fn branch_act(po: &Po) -> Option<f64> {
 }
 
 /// Balanced arm.
-pub(crate) fn balanced_params(po: &Po, x: f64) -> DropVarParameter {
+pub(crate) fn balanced_params(po: &Po, x: f64) -> DropVarParam {
     let Some(act) = branch_act(po) else {
-        return DropVarParameter::default();
+        return (0, 0, 0);
     };
     match act {
         40.0.. => {
             let limit = ((act - 40.0).powf(x) * 2.0 + 5.0).round() as usize;
-            DropVarParameter::new(limit, 5)
+            (limit, 5, 1)
         }
-        ..10.0 => DropVarParameter::default(),
-        _ => DropVarParameter::new(1, (act - 10.0) as usize / 10 + 2),
+        ..10.0 => (0, 0, 0),
+        _ => (1, (act - 10.0) as usize / 10 + 2, 1),
     }
 }
 
 /// Aggressive dynamic arm: lower thresholds, stronger generalization effort.
-fn aggressive_params(po: &Po) -> DropVarParameter {
+fn aggressive_params(po: &Po) -> DropVarParam {
     let Some(act) = branch_act(po) else {
-        return DropVarParameter::new(1, 1);
+        return (1, 1, 1);
     };
     match act {
         25.0.. => {
             let limit = ((act - 25.0).powf(0.3) * 2.5 + 6.0).round() as usize;
-            DropVarParameter::new(limit, 6)
+            (limit, 6, 1)
         }
-        ..5.0 => DropVarParameter::new(1, 1),
-        _ => DropVarParameter::new(2, (act - 5.0) as usize / 8 + 3),
+        ..5.0 => (1, 1, 1),
+        _ => (2, (act - 5.0) as usize / 8 + 3, 1),
     }
 }
 
 /// Conservative dynamic arm: higher thresholds, capped generalization effort.
-fn conservative_params(po: &Po) -> DropVarParameter {
+fn conservative_params(po: &Po) -> DropVarParam {
     let Some(act) = branch_act(po) else {
-        return DropVarParameter::default();
+        return (0, 0, 0);
     };
     match act {
         50.0.. => {
             let limit = (((act - 50.0).powf(0.3) * 1.5 + 4.0).round() as usize).min(6);
-            DropVarParameter::new(limit, 3)
+            (limit, 3, 1)
         }
-        _ => DropVarParameter::default(),
+        ..15.0 => (0, 0, 0),
+        _ => (1, ((act - 15.0) as usize / 12 + 1).min(3), 0),
     }
 }
 
@@ -137,7 +138,7 @@ impl CtgMab {
     }
 
     /// Select a generalization strategy with LinUCB
-    pub fn infer(&self, inp: &Ic3MabVector, po: &Po) -> (DropVarParameter, usize) {
+    pub fn infer(&self, inp: &Ic3MabVector, po: &Po) -> (DropVarParam, usize) {
         let mut best_arm = 0;
         let mut best_score = f64::NEG_INFINITY;
         // LinUCB arm selection: argmax of theta^T x + alpha * sqrt(x^T A^-1 x).
