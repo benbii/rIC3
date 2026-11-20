@@ -3,8 +3,14 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple, Union
-from mcp.server.fastmcp import FastMCP
+from typing import List, Sequence, Tuple
+
+try:
+    from mcp.server.mcpserver import MCPServer
+except ModuleNotFoundError as exc:
+    if exc.name != "mcp.server.mcpserver":
+        raise
+    from mcp.server.fastmcp import FastMCP as MCPServer
 from vcdvcd import VCDVCD
 
 
@@ -139,206 +145,221 @@ def _value_at(times: Sequence[int], values: Sequence[str], t: int) -> str:
     return values[idx]
 
 
-def _format_hex(val: str) -> str:
-    if val is None or val == "x":
-        return "X"
-
-    s = str(val).strip()
-    if not s:
-        return s
-
-    # vcdvcd may return vectors as "0101" or "b0101"; normalize.
-    if (s.startswith("b") or s.startswith("B")) and len(s) > 1:
-        s_bits = s[1:]
-    elif s.startswith("0b") or s.startswith("0B"):
-        s_bits = s[2:]
-    else:
-        s_bits = s
-
-    # If there are any unknown/high-impedance bits, keep it as a binary bitstring.
-    # (Do not attempt hex conversion, since hex would be ambiguous.)
-    lowered = s_bits.lower()
-    if any(c in lowered for c in ("x", "z")):
-        return "0b_" + s_bits
-
-    if s_bits and all(c in "01" for c in s_bits):
-        h = hex(int(s_bits, 2))
-        if h.startswith("0x"):
-            return "0x_" + h[2:]
-        return h
-
-    return s
+def _normalize_bits(value: str, width: int) -> str:
+    bits = str(value).strip().lower()
+    if bits.startswith("0b"):
+        bits = bits[2:]
+    elif bits.startswith("b"):
+        bits = bits[1:]
+    if not bits or any(bit not in "01xz" for bit in bits):
+        raise ValueError(f"Not a binary VCD value: {value}")
+    # VCD abbreviates leading zeros, or repeats a leading X/Z.
+    fill = bits[0] if bits[0] in "xz" else "0"
+    return bits.rjust(width, fill)[-width:]
 
 
-def _steps_json(
-    vcd_path: str,
-    signals: Sequence[str],
-) -> Dict[str, Union[List[str], str]]:
+def _format_value(bits: str) -> Tuple[str, bool]:
+    """Return the display value and whether a mixed hex digit zero-filled X/Z."""
+    if len(bits) <= 8:
+        return "b" + bits, False
+    digits: List[str] = []
+    zero_filled = False
+    for end in range(len(bits), 0, -4):
+        nibble = bits[max(0, end - 4):end]
+        unknown = any(bit in "xz" for bit in nibble)
+        known = any(bit in "01" for bit in nibble)
+        if not known:
+            digits.append("z" if all(bit == "z" for bit in nibble) else "x")
+        else:
+            zero_filled |= unknown
+            digits.append(format(int(nibble.replace("x", "0").replace("z", "0"), 2), "x"))
+    return "h" + "".join(reversed(digits)), zero_filled
+
+
+def _select_signals(available: Sequence[str], requested: Sequence[str]):
+    """Resolve ordinary names first; slices are display views of existing signals."""
+    selected = []
+    not_found = []
+    seen = set()
+    for name in requested:
+        matches, _ = _expand_signal_names(available, [name])
+        bounds = None
+        if not matches:
+            selection = re.fullmatch(r"(.+)\[(\d+)(?::(\d+))?\]", name)
+            if selection:
+                base, high, low = selection.groups()
+                bounds = (int(high), int(low if low is not None else high))
+                bases = {sig: re.sub(r"\[\d+:\d+\]$", "", sig) for sig in available}
+                resolved, _ = _expand_signal_names(sorted(set(bases.values())), [base])
+                matches = [sig for base_name in resolved for sig in available if bases[sig] == base_name]
+        if not matches and name not in not_found:
+            not_found.append(name)
+        for signal in matches:
+            label = signal
+            if bounds is not None:
+                base = re.sub(r"\[\d+:\d+\]$", "", signal)
+                label = f"{base}[{bounds[0]}:{bounds[1]}]"
+            if label not in seen:
+                selected.append((label, signal, bounds))
+                seen.add(label)
+    return selected, not_found
+
+
+def _read_rows(vcd_path: str, signals: Sequence[str]):
     if not signals:
         raise ValueError("signals must be a non-empty list")
-
     vcd = VCDVCD(vcd_path, only_sigs=False)
-    raw_signals = getattr(vcd, "signals", [])
-    stripped_to_raw: Dict[str, str] = {_strip_end_prefix(s): s for s in raw_signals}
-    available = sorted(stripped_to_raw.keys())
-    signal_names, not_found = _expand_signal_names(available, signals)
+    stripped_to_raw = {_strip_end_prefix(s): s for s in vcd.signals}
+    selected, not_found = _select_signals(sorted(stripped_to_raw), signals)
     step_times = _sample_times(vcd_path)
-
     if not step_times:
         raise ValueError("No steps found (no sampled timepoints)")
+    rows = []
+    for label, signal, bounds in selected:
+        data = vcd[stripped_to_raw[signal]]
+        if data.tv is None:
+            raise ValueError(f"No data for signal: {signal}")
+        width = int(data.size)
+        times, values = _build_tv_index(data.tv)
+        samples = [_normalize_bits(_value_at(times, values, t), width) for t in step_times]
+        if bounds is not None:
+            high, low = bounds
+            declared = re.search(r"\[(\d+):(\d+)\]$", signal)
+            left, right = map(int, declared.groups()) if declared else (width - 1, 0)
+            indices = list(range(left, right + (1 if left <= right else -1), 1 if left <= right else -1))
+            chosen = list(range(high, low + (1 if high <= low else -1), 1 if high <= low else -1))
+            if any(bit not in indices for bit in chosen):
+                raise ValueError(f"Slice out of range: {label}")
+            positions = [indices.index(bit) for bit in chosen]
+            samples = ["".join(bits[pos] for pos in positions) for bits in samples]
+            width = len(positions)
+        rows.append((label, width, samples))
+    return step_times, rows, not_found
 
-    sig_indexes: Dict[str, Tuple[List[int], List[str]]] = {}
-    for s in signal_names:
-        raw_name = stripped_to_raw[s]
-        tv = getattr(vcd[raw_name], "tv", None)
-        if tv is None:
-            raise ValueError(f"No data for signal: {s}")
-        sig_indexes[s] = _build_tv_index(tv)
 
-    result: Dict[str, Union[List[str], str]] = {}
-    for s in signal_names:
-        times, values = sig_indexes[s]
-        row_vals = [_format_hex(_value_at(times, values, t)) for t in step_times]
-        result[s] = row_vals
-
-    # Add placeholder for signals that were not found
-    for s in not_found:
-        result[s] = "<SIGNAL NOT FOUND OR IRRELEVANT>"
-
-    return result
+_X_HINT = (
+    "X/Z bits are unconstrained formal-trace bits, not simulated hardware unknowns; "
+    "do not infer zero or reuse a previous step's value."
+)
+_HEX_HINT = (
+    "Mixed hex digits display X/Z as zero (x->0); this is display-only. "
+    "Request <=8-bit slices, e.g. signal[7:0], to reveal those bits in binary."
+)
 
 
-def _trace_info(vcd_path: str) -> Dict[str, object]:
+def _trace_info(vcd_path: str) -> str:
     all_times = _extract_time_markers(vcd_path)
     step_times = _sample_times(vcd_path)
     kind = _trace_kind(vcd_path)
-    return {
-        "trace_kind": kind,
-        "logical_step_count": len(step_times),
-        "logical_steps": [
-            {
-                "step": step,
-                "timestamp": timestamp,
-                "role": _step_role(kind, step, len(step_times)),
-            }
-            for step, timestamp in enumerate(step_times)
-        ],
-        "terminal_timestamp": all_times[-1],
-        "signal_count": len(_load_vcd_signals(vcd_path)),
-        "x_semantics": (
-            "X means the lifted formal trace leaves that bit unconstrained; "
-            "it is not a simulated hardware unknown and must not be replaced by 0 "
-            "or by a previous step's value."
-        ),
-        "terminal_timestamp_semantics": (
-            "The final VCD timestamp closes the file and is not a logical trace step."
-        ),
-    }
+    signals = _load_vcd_signals(vcd_path)
+    lines = [f"{kind}: {len(step_times)} logical steps, {len(signals)} signals", "Step Time Role"]
+    lines.extend(f"{step} {timestamp} {_step_role(kind, step, len(step_times))}"
+                 for step, timestamp in enumerate(step_times))
+    lines.append(f"Terminal timestamp {all_times[-1]} closes the VCD; it is not a logical step.")
+    if signals and step_times:
+        _, rows, _ = _read_rows(vcd_path, signals)
+        if any(any(bit in bits for bit in "xz") for _, _, samples in rows for bits in samples):
+            lines.append(_X_HINT)
+    return "\n".join(lines)
 
 
-def _trace_table(vcd_path: str, signals: Sequence[str]) -> Dict[str, object]:
+def _trace_table(vcd_path: str, signals: Sequence[str]) -> str:
     if len(signals) > 16:
         raise ValueError("trace_table accepts at most 16 requested signals")
-    values = _steps_json(vcd_path, signals)
-    step_times = _sample_times(vcd_path)
+    step_times, rows, not_found = _read_rows(vcd_path, signals)
+    return _render_values(vcd_path, step_times, rows, not_found)
+
+
+def _render_values(vcd_path, step_times, rows, not_found) -> str:
+    lines = [f"found {len(rows)} signals", "Signal Bits " + " ".join(map(str, range(len(step_times))))]
+    has_unknown = False
+    zero_filled = False
+    for name, width, samples in rows:
+        formatted = []
+        for bits in samples:
+            has_unknown |= any(bit in bits for bit in "xz")
+            value, filled = _format_value(bits)
+            zero_filled |= filled
+            formatted.append(value)
+        lines.append(f"{name} {width} " + " ".join(formatted))
+    for name in not_found:
+        lines.append(f"{name} <SIGNAL NOT FOUND OR IRRELEVANT>")
     kind = _trace_kind(vcd_path)
-    columns = list(values)
-
-    def cell(value: str) -> str:
-        return value.replace("|", "\\|")
-
-    header = ["step", "time", *columns]
-    lines = [
-        "| " + " | ".join(header) + " |",
-        "| " + " | ".join(["---"] * len(header)) + " |",
-    ]
-    for step, timestamp in enumerate(step_times):
-        label = str(step)
-        if step == len(step_times) - 1 and kind in ("CTI", "CEX"):
-            label += " (failure)"
-        row = [label, str(timestamp)]
-        for name in columns:
-            signal_values = values[name]
-            if isinstance(signal_values, list):
-                row.append(cell(signal_values[step]))
-            else:
-                row.append(cell(signal_values))
-        lines.append("| " + " | ".join(row) + " |")
-
-    return {
-        "trace_kind": kind,
-        "logical_step_count": len(step_times),
-        "table": "\n".join(lines),
-        "notes": [
-            "The last displayed row is the assertion-failure step."
-            if kind in ("CTI", "CEX")
-            else "The last displayed row is the final logical step.",
-            "0b_ values contain unconstrained X/Z bits and are intentionally not converted to hex.",
-            "<SIGNAL NOT FOUND OR IRRELEVANT> is not a zero value.",
-        ],
-    }
+    role = "assertion-failure step" if kind in ("CTI", "CEX") else "final logical step"
+    lines.append(f"{kind}: step {len(step_times) - 1} is the {role}.")
+    lines.append("Step timestamps: " + " ".join(f"{step}={t}" for step, t in enumerate(step_times)))
+    lines.append("The trailing VCD timestamp is excluded; it is not a logical step.")
+    if not_found:
+        lines.append("<SIGNAL NOT FOUND OR IRRELEVANT> is not a zero value.")
+    if has_unknown:
+        lines.append(_X_HINT)
+    if zero_filled:
+        lines.append(_HEX_HINT)
+    return "\n".join(lines)
 
 
-mcp = FastMCP("vcd-tools")
+mcp = MCPServer("vcd-tools")
 
 
 @mcp.tool(
     name="trace_info",
+    structured_output=False,
     description=(
-        "Describe a CIll CEX/CTI VCD as logical model-checking steps. Excludes the "
-        "trailing VCD-only timestamp and explains the formal meaning of X. The "
-        "vcd_path must be an absolute path."
+        "Describe a CIll CEX/CTI VCD as plain-text logical model-checking steps. "
+        "Excludes the trailing VCD-only timestamp. The vcd_path must be an absolute path."
     ),
 )
-def trace_info(vcd_path: str) -> Dict[str, object]:
+def trace_info(vcd_path: str) -> str:
     return _trace_info(vcd_path)
 
 
 @mcp.tool(
     name="search_signals",
-    description="Search signals in a VCD file by regex pattern. Returns matching signal names. The vcd_path must be an absolute path. If more than 50 signals match, only the first 50 are returned.",
+    structured_output=False,
+    description=(
+        "Search VCD signal names by regex. Returns a plain-text count and one name per line. "
+        "Shows at most 50 matches. The vcd_path must be an absolute path."
+    ),
 )
-def search_signals(vcd_path: str, pattern: str) -> List[str]:
-    signals = _load_vcd_signals(vcd_path)
+def search_signals(vcd_path: str, pattern: str) -> str:
     regex = re.compile(pattern)
-    matched = [s for s in signals if regex.search(s)]
+    matched = [s for s in _load_vcd_signals(vcd_path) if regex.search(s)]
+    lines = [f"found {len(matched)} signals", *matched[:50]]
     if len(matched) > 50:
-        return [
-            f"Too many signals matched ({len(matched)}), only showing first 50."
-        ] + matched[:50]
-    return matched
+        lines.append(f"Too many signals matched ({len(matched)}), only showing first 50.")
+    return "\n".join(lines)
 
 
 @mcp.tool(
     name="trace_table",
+    structured_output=False,
     description=(
-        "Display up to 16 selected CIll CEX/CTI signals in one compact Markdown "
-        "table with one row per logical step. Signal names may be exact or unique "
-        "hierarchical suffixes. Preserves partial values containing X instead of "
-        "guessing them. The vcd_path must be an absolute path."
+        "Display up to 16 requested CIll CEX/CTI signals as plain text: Signal Bits and "
+        "one column per logical step. Exact, case-insensitive, slash variants and hierarchical "
+        "suffix names are supported; suffixes expand to all matches. Display slices such as "
+        "signal[7:0] are supported. Widths <=8 use binary; wider values use hex, with X/Z "
+        "zero-filled in mixed hex digits and a hint when that happens. "
+        "The vcd_path must be an absolute path."
     ),
 )
-def trace_table(vcd_path: str, signals: List[str]) -> Dict[str, object]:
+def trace_table(vcd_path: str, signals: List[str]) -> str:
     return _trace_table(vcd_path, signals)
 
 
 @mcp.tool(
     name="signal_values",
+    structured_output=False,
     description=(
-        "Returns the values of selected signals as a JSON object. Keys are signal names, "
-        "and values are arrays representing the signal state at each logical step. "
-        "X bits are unconstrained formal-trace bits, not simulated hardware unknowns. "
-        "The vcd_path must be an absolute path."
+        "Return selected signal values in the same plain-text format as trace_table, "
+        "without the 16-request limit. Supports display slices, e.g. signal[7:0]. "
+        "Widths <=8 use binary; wider values use hex. Mixed hex digits zero-fill X/Z "
+        "for display and include a hint. The vcd_path must be an absolute path."
     ),
 )
-def signal_values(
-    vcd_path: str,
-    signals: List[str],
-) -> Dict[str, Union[List[str], str]]:
-    return _steps_json(
-        vcd_path,
-        signals,
-    )
+def signal_values(vcd_path: str, signals: List[str]) -> str:
+    # Preserve signal_values' unrestricted request count.
+    step_times, rows, not_found = _read_rows(vcd_path, signals)
+    return _render_values(vcd_path, step_times, rows, not_found)
 
 
 if __name__ == "__main__":

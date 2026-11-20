@@ -171,7 +171,6 @@ impl CIll {
             Arc::new(invariants),
             self.ind_depth,
         ));
-        let mut results = vec![true; self.ts.bad.len()];
         let mut workers = Vec::with_capacity(remaining.len());
         for prop in remaining {
             let prepared = Arc::clone(&prepared);

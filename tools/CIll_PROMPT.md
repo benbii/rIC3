@@ -1,31 +1,11 @@
-You are an agent doing ablation experiments. Read original workflow first.
-
-I am in the `rocket` design/check directory, trying to prove `o_*` target
-assertions, using `ric3 cill check`. Its key advantage is when proving one
-assertion, others are assumed true. Therefore, helpers and target assertions
-support one another, and a useful helper stating a real, general fact about the
-design cuts away unreachable states that make target assertion(s) difficult to
-prove. Add helper assertions inside the designated helper block.
-
-In this campaign, prove the following Load/store instructions:
-LB, LBU, LD, LH, LHU, LW, LWU, SB, SD, SH, SW, C.LD, C.LDSP, C.LW, C.LWSP,
-C.SD, C.SDSP, C.SW, C.SWSP
-In this campaign, prove the following logical instructions:
-AND, ANDI, OR, ORI, XOR, XORI, SLL, SLLI, SLLIW, SLLW, SRL, SRLI, SRLIW, SRLW,
-SRA, SRAI, SRAIW, SRAW, C.AND, C.ANDI, C.OR, C.XOR, C.SLLI, C.SRAI, C.SRLI
-In this campaign, prove the following arithmetic instructions:
-ADD, ADDI, ADDIW, ADDW, SUB, SUBW, LUI, AUIPC, SLT, SLTI, SLTIU, SLTU, C.ADD,
-C.ADDI, C.ADDI16SP, C.ADDI4SPN, C.ADDIW, C.ADDW, C.SUB, C.SUBW, C.LI, C.LUI, C.MV
-MUL, MULH, MULHSU, MULHU, MULW, DIV, DIVU, DIVUW, DIVW, REM, REMU, REMUW, REMW (ALTOPS)
-In this campaign, prove the following branching instructions:
-BEQ, BNE, BLT, BLTU, BGE, BGEU, JAL, JALR, C.BEQZ, C.BNEZ, C.J, C.JALR, C.JR
-some of the listed instructions may be absent given the exact processor config.
+Verify the assertions in the tasks at curent directory using `ric3 cill check`.
 Start with whichever you feel easy to attack, before moving on to increasingly
-harder ones. Several easy "freebies" may succeed without any helpers. For each
-testcase, time starts ticking at its first `ric3 cill <dir> check`, so to
-improve your scores only start checking a case when you actually attack it.
-You may start 2 `ric3` instances in parallel. Please refrain from cheesing by
-looking into other check dirs. Helpers do NOT port cleanly between different checks.
+harder ones. Several easy "freebies" may succeed without any helpers.
+You may start multiple `ric3` instances in parallel, depending on CPU and mem
+usage. Each assertion starts 2 threads, although most die out quickly. The goal
+is proving processor, not evaluating cill flow, so you can do everything at
+your disposal as you wish, such as referring to completed checks
+(/srv/stuff0/cill-exp/ans/) and don't care about statistics like elapsed time.
 
 `ric3 cill <dir> check` produces two kinds of traces:
 - **CEX (counterexample):** a reachable execution that violates an assertion.
@@ -79,10 +59,14 @@ workflow/tooling that would help.
 Use the `cillvcd` MCP, the special purpose VCD viewer for CIll, instead of reading raw VCD text:
 - `trace_info(vcd_path)` reports the logical steps and the trace type conventions.
 - `search_signals(vcd_path, pattern)` finds exact hierarchical names by regular expression.
-- `trace_table(vcd_path, signals=[...])` displays selected signals with one
-  row per logical step. This is usually the most useful query.
-- `signal_values(vcd_path, signals=[...])` returns the same values as a
-  compact JSON object when a table is inconvenient.
+- `trace_table(vcd_path, signals=[...])` returns plain text with one row per
+  signal, its bit width, and one column per logical step (up to 16 requests).
+- `signal_values(vcd_path, signals=[...])` uses the same plain-text format
+  without the 16-request limit.
+- Values of at most 8 bits use binary (`b`); wider values use hexadecimal (`h`).
+  Request display slices such as `signal[7:0]` to inspect individual X bits.
+  A fully unconstrained hex digit is `x`; mixed digits display X/Z bits as zero
+  and include a hint. These zero-filled bits remain unconstrained, not known zero.
 
 CEX constrains reset to be asserted in the initial step and deasserted
 afterwards. State before the first reset edge can still be arbitrary. On the
@@ -96,7 +80,8 @@ to choose that bit to demonstrate the CEX or CTI. It does **not** mean that an
 RTL simulation propagated an unknown value.
 
 - Treat every `X` bit as unconstrained: it may independently be 0 or 1.
-- Never silently replace `X` with zero or reuse a value from the previous step.
+- Never infer zero from an `X` or reuse a value from the previous step. Mixed
+  hex digits zero-fill X/Z for display only; inspect <=8-bit slices for evidence.
 - A known bit is evidence about this trace; an `X` bit is not.
 - A helper may mention a signal that is `X`, but only when the RTL itself
 	justifies the helper. The trace alone provides no evidence for that bit.
@@ -126,9 +111,3 @@ always @(posedge clock) begin
 end
 ```
 Use this when the index is genuinely unconstrained and in range.
-<!-- vim: set ts=2 sw=2 sts=2 noet: -->
-END OF ORIGINAL WORKFLOW
-
-In this ablation I am testing how well agent does WITHOUT the CTI feature.
-Therefore, DO NOT call `ric3 select` or read CTI waveform. `cillvcd` is reserved
-strictly for reading CEX from BMC only.
