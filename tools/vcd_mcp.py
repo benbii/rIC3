@@ -110,8 +110,9 @@ def _sample_times(vcd_path: str) -> List[int]:
 
 
 def _trace_kind(vcd_path: str) -> str:
-    name = Path(vcd_path).name.lower()
-    if "cti" in name:
+    path = Path(vcd_path)
+    name = path.name.lower()
+    if path.parent.name == "cti" or "cti" in name:
         return "CTI"
     if "cex" in name:
         return "CEX"
@@ -305,7 +306,7 @@ mcp = MCPServer("vcd-tools")
     name="trace_info",
     structured_output=False,
     description=(
-        "Describe a CIll CEX/CTI VCD as plain-text logical model-checking steps. "
+        "Describe a model-checking CEX/CTI VCD as plain-text logical model-checking steps. "
         "Excludes the trailing VCD-only timestamp. The vcd_path must be an absolute path."
     ),
 )
@@ -334,7 +335,7 @@ def search_signals(vcd_path: str, pattern: str) -> str:
     name="trace_table",
     structured_output=False,
     description=(
-        "Display up to 16 requested CIll CEX/CTI signals as plain text: Signal Bits and "
+        "Display up to 16 requested CEX/CTI signals as plain text: Signal Bits and "
         "one column per logical step. Exact, case-insensitive, slash variants and hierarchical "
         "suffix names are supported; suffixes expand to all matches. Display slices such as "
         "signal[7:0] are supported. Widths <=8 use binary; wider values use hex, with X/Z "

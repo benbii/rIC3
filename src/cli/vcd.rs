@@ -77,7 +77,6 @@ pub fn wlwitness_vcd(
     wit: &WlWitness,
     sym: &GHashMap<Term, Vec<String>>,
     out: impl Write,
-    filter: &str,
 ) -> io::Result<()> {
     let mut writer = vcd::Writer::new(out);
     writer.timescale(1, TimescaleUnit::NS)?;
@@ -94,29 +93,16 @@ pub fn wlwitness_vcd(
         }
     }
     let mut root = Scope::default();
-    // Strip the parent of `filter` so the dumped hierarchy starts at `filter`.
-    // Example: filter="a.b.c" => parent="a.b" => signal "a.b.c.d" becomes "c.d".
-    let filter_parent = filter.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
     for (term, name) in sym.iter() {
-        if !present_terms.contains(term) {
+        if !present_terms.contains(term) || !matches!(term.sort(), Sort::Bv(_)) {
             continue;
         }
         for name in name.iter() {
-            if !name.starts_with(filter) {
-                continue;
-            }
-            let relative = if filter_parent.is_empty() {
-                name.as_str()
-            } else {
-                name.strip_prefix(filter_parent)
-                    .unwrap()
-                    .trim_start_matches('.')
-            };
             if name.starts_with("_witness_.") {
                 continue;
             }
 
-            let parts: Vec<&str> = relative.split('.').filter(|s| !s.is_empty()).collect();
+            let parts: Vec<&str> = name.split('.').filter(|s| !s.is_empty()).collect();
             if !parts.is_empty() {
                 root.insert(&parts, term.clone());
             }
@@ -192,7 +178,7 @@ mod tests {
         let mut symbols = GHashMap::default();
         symbols.insert(term, vec!["signal".to_string()]);
         let mut output = Vec::new();
-        wlwitness_vcd(&witness, &symbols, &mut output, "").unwrap();
+        wlwitness_vcd(&witness, &symbols, &mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
 
         let frame_one = output.split("#1\n").nth(1).unwrap();

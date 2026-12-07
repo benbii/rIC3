@@ -15,8 +15,8 @@ use btor::Btor;
 use giputils::hash::{GHashMap, GHashSet};
 use log::{debug, error, warn};
 use logicrs::{
-    LboolVec, VarSymbols,
-    fol::{self, BvTermValue, Term, TermValue},
+    VarSymbols,
+    fol::{Term, TermValue},
 };
 use std::{fmt::Display, mem::take, path::Path, process::Command};
 
@@ -101,64 +101,17 @@ impl BtorFrontend {
 }
 
 impl BtorFrontend {
-    pub fn deserialize_wl_unsafe_certificate(&self, content: String) -> WlWitness {
-        let mut lines = content.lines();
-        let first = lines.next().unwrap();
-        assert_eq!(first, "sat");
-        let second = lines.next().unwrap();
-        assert!(second.starts_with('b'));
-        let bad_id = second[1..].parse::<usize>().unwrap();
-        let mut witness = WlWitness::new();
-        witness.bad_id = bad_id;
-        let mut current_frame = 0;
-        let mut is_state = false;
-
-        for line in lines {
-            if line == "." {
-                break;
+    /// Locate a port in the declaration order of the input BTOR2 model.
+    pub fn original_port(&self, term: &Term) -> Option<(bool, usize)> {
+        if let Some(&index) = self.idmap.get(term) {
+            if self.owts.input.get(index) == Some(term) {
+                return Some((false, index));
             }
-            if let Some(stripped) = line.strip_prefix('#') {
-                let k = stripped.parse::<usize>().unwrap();
-                if k >= witness.len() {
-                    witness.resize(k + 1);
-                }
-                current_frame = k;
-                is_state = true;
-                continue;
-            }
-            if let Some(stripped) = line.strip_prefix('@') {
-                let k = stripped.parse::<usize>().unwrap();
-                if k >= witness.len() {
-                    witness.resize(k + 1);
-                }
-                current_frame = k;
-                is_state = false;
-                continue;
-            }
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            assert!(parts.len() == 2);
-            let id = parts[0].parse::<usize>().unwrap();
-            let val = LboolVec::from(parts[1]);
-            if is_state {
-                let term = self.owts.latch[id].clone();
-                let tv = TermValue::new(term, fol::Value::Bv(val));
-                witness.state[current_frame].push(tv);
-            } else {
-                let term = self.owts.input[id].clone();
-                let bv = BvTermValue::new(term, val);
-                witness.input[current_frame].push(bv);
+            if self.owts.latch.get(index) == Some(term) {
+                return Some((true, index));
             }
         }
-        for k in 0..witness.len() {
-            for s in take(&mut witness.state[k]) {
-                if self.no_next.contains(s.t()) {
-                    witness.input[k].push(s.into_bv());
-                } else {
-                    witness.state[k].push(s);
-                }
-            }
-        }
-        witness
+        None
     }
 }
 

@@ -2,6 +2,7 @@ use anyhow::{Context, anyhow};
 use log::{debug, info, warn};
 use std::{
     fmt,
+    ops::ControlFlow,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -29,7 +30,7 @@ impl fmt::Display for WorkerId {
                 write!(f, "ic3-{prop}-{mode}")
             }
             Self::Bmc(order) => write!(f, "bmc-{order}"),
-            Self::Induction(prop) => write!(f, "3-ind-{prop}"),
+            Self::Induction(prop) => write!(f, "induction-{prop}"),
         }
     }
 }
@@ -114,14 +115,14 @@ impl<T: Send + 'static> Worker<T> {
         let control = Arc::new(WorkerControl::default());
         let worker_control = Arc::clone(&control);
         let handle = thread::Builder::new()
-            .name(format!("cill-{id}"))
+            .name(format!("local-proof-{id}"))
             .spawn(move || {
                 let result = run(worker_control);
                 // All engine state and closure captures have been dropped before
                 // publishing this timestamp and the small result tuple.
                 (Instant::now(), result)
             })
-            .with_context(|| format!("cannot launch CIll worker {id}"))?;
+            .with_context(|| format!("cannot launch local-proof worker {id}"))?;
         Ok(Self {
             id,
             started,
@@ -160,7 +161,7 @@ impl<T: Send + 'static> Worker<T> {
                 .take()
                 .unwrap()
                 .join()
-                .map_err(|_| anyhow!("CIll worker {} panicked", self.id))?;
+                .map_err(|_| anyhow!("local-proof worker {} panicked", self.id))?;
             if self.deadline.is_some_and(|deadline| finished > deadline) {
                 self.ignore();
                 drop(result);
@@ -203,7 +204,7 @@ pub(super) struct WorkerSummary {
 pub(super) fn supervise<T: Send + 'static>(
     phase: &str,
     mut workers: Vec<Worker<T>>,
-    mut collect: impl FnMut(usize, T),
+    mut collect: impl FnMut(usize, T) -> ControlFlow<()>,
 ) -> anyhow::Result<WorkerSummary> {
     let total = workers.len();
     let mut remaining = total;
@@ -216,9 +217,11 @@ pub(super) fn supervise<T: Send + 'static>(
         for (index, worker) in workers.iter_mut().enumerate() {
             match worker.poll(now)? {
                 Some(Completion::Finished(result)) => {
-                    collect(index, result);
                     summary.finished += 1;
                     remaining -= 1;
+                    if collect(index, result).is_break() {
+                        return Ok(summary);
+                    }
                 }
                 Some(Completion::Ignored) => {
                     summary.ignored += 1;
@@ -315,6 +318,7 @@ mod tests {
         let summary = supervise("test", vec![fast, rogue], |_, result| {
             assert!(dropped.load(Ordering::Acquire));
             received.push(result);
+            ControlFlow::Continue(())
         })
         .unwrap();
         assert_eq!(summary.finished, 1);
@@ -355,7 +359,11 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         let mut received = Vec::new();
-        let summary = supervise("test", vec![worker], |_, result| received.push(result)).unwrap();
+        let summary = supervise("test", vec![worker], |_, result| {
+            received.push(result);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
         assert_eq!(summary.ignored, 0);
         assert_eq!(received, vec![(false, vec![1])]);
 
@@ -413,7 +421,11 @@ mod tests {
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         worker.deadline = Some(Instant::now());
         let mut proved = false;
-        let summary = supervise("induction", vec![worker], |_, result| proved = result).unwrap();
+        let summary = supervise("induction", vec![worker], |_, result| {
+            proved = result;
+            ControlFlow::Continue(())
+        })
+        .unwrap();
         release_tx.send(()).unwrap();
         exited_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!proved);

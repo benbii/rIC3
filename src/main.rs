@@ -10,7 +10,7 @@ fn main() -> anyhow::Result<()> {
     cli_main()
 }
 
-fn logger_init() {
+fn logger_init(target: Target) {
     env_logger::Builder::from_default_env()
         .format(|buf, record| {
             let now = time::OffsetDateTime::now_utc();
@@ -30,6 +30,6 @@ fn logger_init() {
             )
         })
         .format_target(false)
-        .target(Target::Stdout)
+        .target(target)
         .init();
 }

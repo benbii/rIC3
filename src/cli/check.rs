@@ -66,7 +66,7 @@ pub fn check(mut chk: CheckConfig, cfg: EngineConfig) -> anyhow::Result<()> {
     if env::var("RUST_LOG").is_err() {
         unsafe { env::set_var("RUST_LOG", "info") };
     }
-    logger_init();
+    logger_init(env_logger::Target::Stdout);
     chk.model = chk.model.canonicalize()?;
     info!("the model to be checked: {}", chk.model.display());
     let mut tmp_cert = None;

@@ -1,0 +1,9 @@
+name = "btor-mctp"
+srcDir = "lean"
+defaultTargets = ["BtorProof"]
+
+[[lean_lib]]
+name = "BtorProof"
+roots = ["Btor", "BtorGates", "BtorGateSound", "WordModel", "WordReplay", "WordReplaySound", "ArrayNative"]
+defaultFacets = ["shared"]
+moreLeanArgs = ["-j2", "-s65536", "-DwarningAsError=true"]

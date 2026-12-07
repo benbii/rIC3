@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""Lower, cut, certify, and replay BTOR2 safety checks."""
+
+import argparse
+from collections import defaultdict
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+LIBRARY = Path(__file__).resolve().parent / "btor-mctp"
+LEAN_SOURCE = LIBRARY / "lean"
+RECIPE = ("full.btor2", "cut.btor2", "witness.btor2", "candidate.json")
+EXPORT = Path("ric3proj/local-proof/proof.json")
+
+
+def yosys_token(value):
+    if not isinstance(value, str) or not value or re.search(r"""[\s"'#;]""", value):
+        raise ValueError(f"invalid Yosys script token {value!r}")
+    return value
+
+
+def compile_rtl(task):
+    task = task.resolve()
+    config = tomllib.loads(task.read_text())
+    dut, modeling = config["dut"], config.get("modeling", {})
+    parser = modeling.get("parser", "yosys")
+    if parser not in {"yosys", "yosys_slang"}:
+        raise ValueError(f"unknown Verilog parser {parser!r}")
+    slang = parser == "yosys_slang"
+    output = task.with_name("full.btor2")
+    with tempfile.TemporaryDirectory(dir=task.parent, prefix=".btor-") as tmp:
+        work = Path(tmp)
+        for name in dut["files"] + dut.get("include_files", []):
+            source = task.parent / name
+            if source.resolve() == output.resolve():
+                raise ValueError(f"{output} overlaps a source file")
+            target = work / source.name
+            if target.exists():
+                raise ValueError(f"duplicate source basename {source.name!r}")
+            shutil.copyfile(source, target)
+        files = " ".join(yosys_token(Path(name).name) for name in dut["files"])
+        read = "read_slang -Wnone -D FORMAL -D YOSYS_SLANG" if slang else "read_verilog -formal -sv"
+        commands = [
+            f"{read} {files}",
+            f"prep -flatten -top {yosys_token(dut['top'])}",
+            "hierarchy -smtcheck -nokeep_prints",
+            "scc -select", "simplemap", "select -clear",
+            "memory_nordff",
+        ]
+        if reset := dut.get("reset"):
+            sequence = "0,1" if reset.startswith("!") else "1,0"
+            commands.append(f"fminit -seq {yosys_token(reset.removeprefix('!'))} {sequence}")
+        commands += [
+            "chformal -cover -remove", "chformal -early", "async2sync",
+            "formalff -clk2ff -ff2anyinit -hierarchy -assume",
+        ]
+        keep_arrays = modeling.get("keep_arrays", [])
+        if not isinstance(keep_arrays, list):
+            raise ValueError("modeling.keep_arrays must be a list of flattened memory names")
+        selection = ""
+        for i, pattern in enumerate(keep_arrays):
+            group = f"mctp_keep_{i}"
+            commands += [
+                f"select -set {group} t:$mem_v2 c:{yosys_token(pattern)} %i",
+                f"select -assert-count 1 @{group}",
+            ]
+            selection += f" @{group} %d"
+        commands += [
+            f"memory_map -formal t:$mem_v2{selection}" if selection else "memory_map -formal",
+            "dffunmap", "setundef -undriven -anyseq", "opt -fast", "opt_clean",
+            "delete -output", "rename -witness", "check", "write_btor full.btor2",
+        ]
+        (work / "lower.ys").write_text("\n".join(commands) + "\n")
+        subprocess.run(["yosys", "-Qq", *(["-m", "slang"] if slang else []), "-s", "lower.ys"],
+                       cwd=work, check=True)
+        (work / output.name).replace(output)
+    print(output)
+
+
+def records(source):
+    for line in source.splitlines():
+        fields = line.partition(";")[0].split()
+        if fields:
+            yield int(fields[0]), fields
+
+
+# Number of fields after the opcode, including the sort where there is one.
+OPERANDS = {
+    op: arity for arity, ops in enumerate((
+        "",
+        "input state zero one ones output bad constraint fair",
+        "const constd consth not inc dec neg redand redor redxor",
+        "init next read uext sext iff implies eq neq sgt ugt sgte ugte slt ult slte ulte "
+        "and nand nor or xnor xor rol ror sll sra srl add mul sdiv udiv smod srem urem "
+        "sub saddo uaddo sdivo smulo umulo ssubo usubo concat",
+        "slice ite write",
+    )) for op in ops.split()
+}
+
+
+def symbol(row):
+    arity = OPERANDS.get(row[1])
+    return row[-1] if arity is not None and len(row) == arity + 3 else None
+
+
+def assertions(source):
+    return [(symbol(row), int(row[2])) for _, row in records(source) if row[1] == "bad"]
+
+
+def cut_model(full, output, signals, required=()):
+    if full.resolve() == output.resolve():
+        raise ValueError("the cut must have a different path from the full model")
+    source = full.read_text()
+    rows = dict(records(source))
+    widths = {i: int(row[3]) for i, row in rows.items() if row[1:3] == ["sort", "bitvec"]}
+    array_sorts = {i: (widths[int(row[3])], widths[int(row[4])])
+                   for i, row in rows.items() if row[1:3] == ["sort", "array"]}
+    names = defaultdict(list)
+    for i, row in rows.items():
+        if row[1] not in {"bad", "init", "next", "constraint", "fair", "justice"}:
+            if name := symbol(row):
+                names[name].append(i)
+
+    def reference(i):
+        row = rows[abs(i)]
+        while row[1] == "output" or (row[1] in {"uext", "sext"} and row[4] == "0"):
+            operand = int(row[2] if row[1] == "output" else row[3])
+            if abs(operand) >= abs(i):
+                raise ValueError(f"forward signal reference at @{i}")
+            i = operand if i > 0 else -operand
+            row = rows[abs(i)]
+        return i
+
+    def resolve(name, symbols, root):
+        if re.fullmatch(r"@-?[0-9]+", name):
+            i = int(name[1:])
+            ids = {root(i)} if abs(i) in rows else set()
+        else:
+            ids = {root(i) for i in symbols[name]}
+        if len(ids) != 1:
+            choices = ", ".join(f"@{i}" for i in sorted(ids))
+            raise ValueError(f"ambiguous name {name!r} ({choices})" if ids else f"unknown name {name!r}")
+        return ids.pop()
+
+    memory_ops = {"state", "write", "ite", "next"}
+    array_sort_tokens = set(map(str, array_sorts))
+    memory_states, memory_rows, reads = set(), set(array_sorts), set()
+    for i, row in rows.items():
+        op = row[1]
+        if op == "read":
+            reads.add(i)
+        elif op == "output" and rows[abs(int(row[2]))][2] in array_sort_tokens:
+            raise ValueError(f"array output @{i} is unsupported")
+        elif op not in {"sort", "bad", "output", "constraint", "fair", "justice"} and int(row[2]) in array_sorts:
+            if op not in memory_ops:
+                raise ValueError(f"unsupported array operation {op} at @{i}")
+            memory_rows.add(i)
+            if op == "state":
+                memory_states.add(i)
+
+    words, arrays, descriptions = set(), set(), []
+    for name in signals:
+        i = resolve(name, names, lambda node: abs(reference(node)))
+        row = rows[i]
+        if i in memory_states:
+            arrays.add(i)
+            address, data = array_sorts[int(row[2])]
+            descriptions.append(f"{name} -> @{i} ({2 ** address} x {data} bits, symbolic reads)")
+        elif row[1] not in {"input", "state", "sort", "bad", "init", "next", "constraint", "fair", "justice"} and int(row[2]) in widths:
+            words.add(i)
+            descriptions.append(f"{name} -> @{i} ({widths[int(row[2])]} bits)")
+        else:
+            raise ValueError(f"{name!r} at @{i} is neither a combinational value nor an array state")
+    if arrays != memory_states:
+        omitted = ", ".join(symbol(rows[i]) or f"@{i}" for i in sorted(memory_states - arrays))
+        raise ValueError(f"name every array state to produce a scalar proof model. Missing {omitted}")
+
+    lines = []
+    for line in source.splitlines():
+        fields = line.partition(";")[0].split()
+        i = int(fields[0]) if fields else None
+        if i in words or i in reads:
+            name = symbol(rows[i]) or (f"cut_read_{i}" if i in reads else f"cut_{i}")
+            lines.append(f"{i} input {fields[2]} {name}")
+        elif i not in memory_rows:
+            lines.append(line)
+    next_id = max(rows) + 1
+    for name in dict.fromkeys(required):
+        ref = resolve(name, names, reference)
+        row = rows[abs(ref)]
+        if row[1] in {"sort", "bad", "init", "next", "constraint", "fair", "justice"} or widths.get(int(row[2])) != 1:
+            raise ValueError(f"required signal {name!r} must be one bit")
+        lines.append(f"{next_id} constraint {ref}")
+        next_id += 1
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".btor-") as tmp:
+        result = Path(tmp) / "cut.btor2"
+        result.write_text("\n".join(lines) + "\n")
+        result.replace(output)
+    for description in descriptions:
+        print(description)
+    print(output)
+
+
+def import_candidate(source, export, all_cubes):
+    cubes = {tuple(cube) for result in export["ic3"] for cube in result["cubes"]}
+    shared = export["shared_cubes"]
+    indices = range(len(shared)) if all_cubes else sorted({
+        i for result in export["kind"] for i in result["core"]["shared_cubes"]
+    })
+    for i in indices:
+        if not 0 <= i < len(shared):
+            raise ValueError(f"unknown shared cube {i}")
+        cubes.add(tuple(shared[i]))
+    data = {"depth": export["depth"] if export["kind"] else 1, "cubes": []}
+    if not cubes:
+        return source, data
+
+    widths, ports = {}, {"input": [], "state": []}
+    last = 0
+    for last, row in records(source):
+        if row[1:3] == ["sort", "bitvec"]:
+            widths[last] = int(row[3])
+        elif row[1] in ports:
+            ports[row[1]].append((last, widths[int(row[2])]))
+    bit_sort = next(i for i, width in widths.items() if width == 1)
+
+    next_id = last + 1
+    expressions, definitions = [], {}
+
+    def node(op, *args):
+        nonlocal next_id
+        key = (op, *args)
+        if key not in definitions:
+            definitions[key] = next_id
+            expressions.append(" ".join(map(str, (next_id, op, bit_sort, *args))))
+            next_id += 1
+        return definitions[key]
+
+    false, true = node("zero"), node("one")
+    bits = {1: (false, False)}
+    for port in export["port_bits"]:
+        table = ports["state" if port["state"] else "input"]
+        slot, bit = port["slot"], port["bit"]
+        if not 0 <= slot < len(table) or not 0 <= bit < table[slot][1]:
+            raise ValueError(f"out-of-range bit provenance {port}")
+        word, width = table[slot]
+        bits[port["var"]] = (word if width == 1 else node("slice", word, bit, bit), port["inverted"])
+
+    positive, negative = defaultdict(list), defaultdict(list)
+    for clause in export["model"]["relation"]:
+        output = abs(clause[-1])
+        if any(abs(lit) >= output for lit in clause[:-1]):
+            raise ValueError("non-topological gate relation in local-proof export")
+        definitions_for_sign = positive if clause[-1] > 0 else negative
+        definitions_for_sign[output].append(tuple(-lit for lit in clause[:-1]))
+
+    def literal(lit):
+        wire, flipped = bits[abs(lit)]
+        return -wire if (lit < 0) != flipped else wire
+
+    def connect(op, words, identity):
+        value = identity
+        for wire in words:
+            value = wire if value == identity else node(op, value, wire)
+        return value
+
+    def resolve_bit(var):
+        pending = [var]
+        while pending:
+            v = pending.pop()
+            if v in bits:
+                continue
+            choices = [(table[v], flip) for table, flip in ((positive, False), (negative, True)) if v in table]
+            if not choices:
+                raise ValueError(f"no port bit or gate definition for Boolean variable {v}")
+            terms, flip = min(choices, key=lambda pair: sum(len(term) + 1 for term in pair[0]))
+            missing = [abs(lit) for term in terms for lit in term if abs(lit) not in bits]
+            if missing:
+                pending.append(v)
+                pending.extend(reversed(missing))
+                continue
+            wire = connect("or", (connect("and", (literal(lit) for lit in term), true) for term in terms), false)
+            bits[v] = abs(wire), (wire < 0) != flip
+
+    for cube in sorted(cubes):
+        mapped = []
+        for lit in cube:
+            resolve_bit(abs(lit))
+            word = literal(lit)
+            mapped.append({"id": abs(word), "bit": 0, "inverted": word < 0})
+        data["cubes"].append(mapped)
+    return source + "\n" + "\n".join(expressions) + "\n", data
+
+
+class Lean:
+    def __init__(self, work):
+        self.case = work / "case"
+        self.case.mkdir(exist_ok=True)
+        self.bin = Path(subprocess.check_output(["elan", "which", "lean"], cwd=LIBRARY, text=True).strip())
+        self.cadical = self.bin.with_name("cadical")
+        cache = LIBRARY / ".lake"
+        cache.mkdir(exist_ok=True)
+        with (cache / "build.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.plugin = subprocess.check_output(
+                [self.bin.with_name("lake"), "-q", "query", "BtorProof:shared"], cwd=LIBRARY, text=True
+            ).strip()
+        self.env = {
+            **os.environ,
+            "LEAN_PATH": os.pathsep.join(map(str, (self.case, cache / "build/lib/lean"))),
+            "LEAN_SRC_PATH": os.pathsep.join(map(str, (self.case, LEAN_SOURCE))),
+        }
+        self.compiled = set()
+
+    def run(self, *args, capture=False):
+        result = subprocess.run([self.bin, f"--load-dynlib={self.plugin}", "-j2", "-s65536", "-Dsat.solver=/nonexistent", "-DwarningAsError=true", *args],
+                                cwd=self.case, env=self.env, stdout=subprocess.PIPE if capture else None,
+                                text=True, check=True)
+        return result.stdout
+
+    def compile(self, path):
+        if path in self.compiled:
+            return
+        for name in self.run("--src-deps", path, capture=True).splitlines():
+            dependency = (self.case / name).resolve()
+            if dependency.is_relative_to(self.case) and dependency != path:
+                self.compile(dependency)
+        self.run("-o", path.with_suffix(".olean"), path)
+        self.compiled.add(path)
+
+    def solve(self, query):
+        certificate = query.with_suffix(".lrat")
+        if certificate.exists():
+            raise ValueError(f"certificate conflicts with an input file: {certificate.name}")
+        result = subprocess.run([self.cadical, "--lrat", "--no-binary", "--quiet", query, certificate],
+                                stdout=subprocess.DEVNULL)
+        query.unlink()
+        if result.returncode == 10:
+            certificate.unlink(missing_ok=True)
+            return False
+        if result.returncode != 20:
+            raise ValueError(f"CaDiCaL exited {result.returncode} on {query.name}")
+        return True
+
+
+def jobs(data):
+    depth = data["depth"]
+    if type(depth) is not int or depth < 1:
+        raise ValueError("candidate depth must be positive")
+    return [(f"base-{i}", f"(.base {i})") for i in range(depth)] + [
+        ("safety", ".safety"), ("preserve", ".preserve"),
+    ]
+
+
+def solve_induction(lean, data):
+    checks = jobs(data)
+    for label in ("safety", "preserve"):
+        (lean.case / f"{label}.lrat").unlink(missing_ok=True)
+    lean.run("-R", LEAN_SOURCE, "--run", LEAN_SOURCE / "Emit.lean")
+    for label, _ in checks:
+        if not (lean.case / f"{label}.lrat").exists() and not lean.solve(lean.case / f"{label}.cnf"):
+            return label
+    return None
+
+
+def check_theorem(lean, data, local):
+    case = lean.case
+    for name in ("Models", "Verdict"):
+        shutil.copyfile(LEAN_SOURCE / f"{name}.lean", case / f"{name}.lean")
+    imports, branches = [], []
+    checks = jobs(data)
+    for i, (label, job) in enumerate(checks):
+        name = f"Job{i}"
+        imports.append(f"import {name}\n")
+        branches.append(f"  · exact {name}.checked\n")
+        (case / f"{name}.lean").write_text(f'''import Models
+namespace Btor.Case.{name}
+open Hybrid.Btor
+private opaque certificate : String := include_str "{label}.lrat"
+set_option maxHeartbeats 0 in
+theorem checked : Job.Checked {job} witness candidate := by
+  exact Job.replay_sound (lrat := certificate) (by native_decide)
+end Btor.Case.{name}
+''')
+    job_list = ", ".join(job for _, job in checks)
+    cases = " | ".join("rfl" for _ in checks)
+    (case / "CheckedCut.lean").write_text("".join(imports) + f'''
+namespace Btor.Case
+open Hybrid.Btor
+theorem witness_safe : witness.Safe := by
+  apply safeOfJobs
+  intro j mem
+  have which : candidate.jobs = [{job_list}] := by native_decide
+  rw [which] at mem
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+  rcases mem with {cases}
+''' + "".join(branches) + '''
+theorem cut_safe : cut.Safe := safeOfExtension extended witness_safe
+end Btor.Case
+''')
+
+    if local:
+        for source in local.rglob("*"):
+            if not source.is_file():
+                continue
+            name = source.relative_to(local)
+            target = case / name
+            if target.exists() or (LEAN_SOURCE / name).exists():
+                raise ValueError(f"local proof input conflicts with a generated file: {name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+    if not (case / "Design.lean").is_file():
+        (case / "Design.lean").write_text('''import Models
+namespace Btor.Case
+open Hybrid.Btor
+theorem assertions_agree : AssertionAgreement full cut := by
+  have identical : changedAssertions full.words cut = [] := by native_decide
+  simp [AssertionAgreement, identical]
+end Btor.Case
+''')
+    if not (case / "Constraints.lean").is_file():
+        (case / "Constraints.lean").write_text('''import Models
+namespace Btor.Case
+open Hybrid.Btor
+theorem constraints_agree : ConstraintAgreement full cut := by
+  have identical : addedConstraints full.words cut = [] := by native_decide
+  simp [ConstraintAgreement, identical]
+end Btor.Case
+''')
+    lean.compile(case / "Verdict.lean")
+    queries = sorted(case.glob("*.smt2"))
+    if queries:
+        digest = hashlib.sha256((case / "full.btor2").read_bytes()).hexdigest()
+        for query in queries:
+            with query.open() as source:
+                if source.readline().strip() != f"; full.btor2 SHA-256 {digest}":
+                    raise ValueError(f"{query.name} belongs to a different full BTOR2 model")
+            result = subprocess.run(["bitwuzla", query], check=True, capture_output=True, text=True)
+            if result.stdout.split() != ["unsat"]:
+                raise ValueError(f"{query.name} returned {result.stdout.strip()!r}, expected unsat")
+
+
+def check_inputs(full, cut, local):
+    original = assertions(full)
+    reduced = assertions(cut)
+    if not original or len(original) != len(reduced):
+        raise ValueError("full and cut must contain the same nonzero number of assertions")
+    if original == reduced:
+        changed = False
+    else:
+        before, after = dict(original), dict(reduced)
+        if (None in before or None in after or len(before) != len(original)
+                or len(after) != len(reduced) or before.keys() != after.keys()):
+            raise ValueError("full and cut assertions must match by unique label or identical ordered observation")
+        changed = before != after
+    if changed and (not local or not (local / "Design.lean").is_file()):
+        raise ValueError("expected local/Design.lean proving Btor.Case.assertions_agree")
+    native_constraints = {int(row[2]) for _, row in records(full) if row[1] == "constraint"}
+    cut_constraints = {int(row[2]) for _, row in records(cut) if row[1] == "constraint"}
+    if cut_constraints - native_constraints and (not local or not (local / "Constraints.lean").is_file()):
+        raise ValueError("expected local/Constraints.lean proving Btor.Case.constraints_agree")
+    return len(original)
+
+
+def certify(full, cut, output, local):
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise ValueError(f"expected a new or empty proof directory: {output}")
+    if local and output.resolve().is_relative_to(local.resolve()):
+        raise ValueError("the proof output is inside the local source directory")
+    original, reduced = full.read_bytes(), cut.read_bytes()
+    proof = json.loads(EXPORT.read_bytes())
+    if proof["version"] != 1:
+        raise ValueError("unsupported local-proof export version")
+    if proof["btor_sha256"] != hashlib.sha256(reduced).hexdigest():
+        raise ValueError(f"{EXPORT} SHA-256 does not match the cut BTOR2")
+    if proof["unproved"]:
+        raise ValueError(f"local-proof has open assertions {proof['unproved']}")
+    count = check_inputs(original.decode(), reduced.decode(), local)
+    covered = {r["target"] for group in ("ic3", "kind") for r in proof[group]}
+    if covered != set(range(count)):
+        raise ValueError(f"{EXPORT} does not certify every cut assertion")
+
+    with tempfile.TemporaryDirectory(prefix="btor-mctp-") as tmp, \
+            tempfile.TemporaryDirectory(dir=output.parent, prefix=".btor-proof-") as staging:
+        lean = Lean(Path(tmp))
+        case = lean.case
+        (case / "full.btor2").write_bytes(original)
+        (case / "cut.btor2").write_bytes(reduced)
+        failure = None
+        for all_cubes in (False, True) if proof["kind"] and proof["shared_cubes"] else (False,):
+            for label in case.glob("base-*.lrat"):
+                label.unlink()
+            witness, data = import_candidate(reduced.decode(), proof, all_cubes)
+            (case / "witness.btor2").write_text(witness)
+            for simple in (False, True):
+                data["simple_path"] = simple
+                (case / "candidate.json").write_text(json.dumps(data, separators=(",", ":")) + "\n")
+                failure = solve_induction(lean, data)
+                if failure is None or failure.startswith("base-"):
+                    break
+            if failure is None or failure.startswith("base-"):
+                break
+        if failure:
+            raise ValueError(f"the imported invariant did not close the {failure} query")
+        recipe = Path(staging) / "proof"
+        recipe.mkdir()
+        for name in RECIPE:
+            shutil.copyfile(case / name, recipe / name)
+        if local:
+            local = shutil.copytree(local, recipe / "local", ignore=shutil.ignore_patterns(
+                "*.cnf", "*.olean", "*.ilean", "*.so", "*.log", "__pycache__",
+            ))
+        check_theorem(lean, data, local)
+        recipe.replace(output)
+    print(f"VERIFIED {count} assertions, full BTOR2 SHA-256 {hashlib.sha256(original).hexdigest()}")
+    print(output)
+
+
+def replay(recipe):
+    with tempfile.TemporaryDirectory(prefix="btor-mctp-") as tmp:
+        work = Path(tmp)
+        case = work / "case"
+        case.mkdir()
+        for name in RECIPE:
+            shutil.copyfile(recipe / name, case / name)
+        original = (case / "full.btor2").read_bytes()
+        local = recipe / "local"
+        local = local if local.exists() else None
+        count = check_inputs(original.decode(), (case / "cut.btor2").read_text(), local)
+        data = json.loads((case / "candidate.json").read_text())
+        jobs(data)
+        lean = Lean(work)
+        if failure := solve_induction(lean, data):
+            raise ValueError(f"the saved invariant did not close the {failure} query")
+        check_theorem(lean, data, local)
+    print(f"VERIFIED {count} assertions, full BTOR2 SHA-256 {hashlib.sha256(original).hexdigest()}")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest="action", required=True)
+    rtl = commands.add_parser("compile", help="lower the task's Verilog to full.btor2")
+    rtl.add_argument("task", type=Path, metavar="TASK.toml",
+                     help="legacy DUT config with optional [modeling].keep_arrays")
+    cut = commands.add_parser("cut", help="replace selected words or array reads with symbolic inputs")
+    cut.add_argument("full", type=Path, metavar="FULL.btor2")
+    cut.add_argument("output", type=Path, metavar="CUT.btor2")
+    cut.add_argument("signals", nargs="+", metavar="SIGNAL", help="BTOR2 symbol or @node-id")
+    cut.add_argument("--require", action="append", default=[], metavar="SIGNAL",
+                     help="add a one-bit cut constraint to prove on the full model in Lean")
+    cert = commands.add_parser("certify", help=f"check {EXPORT} in Lean and save a compact recipe")
+    cert.add_argument("full", type=Path, metavar="FULL.btor2")
+    cert.add_argument("cut", type=Path, metavar="CUT.btor2", help="pass FULL.btor2 again for an unchanged scalar model")
+    cert.add_argument("proof", type=Path, metavar="PROOF/", help="new or empty proof directory")
+    cert.add_argument("local", type=Path, nargs="?", metavar="LOCAL/",
+                      help="local Lean sources and SMT-LIB obligations tied to FULL.btor2")
+    rep = commands.add_parser("replay", help="regenerate LRATs and verify a recipe in Lean")
+    rep.add_argument("proof", type=Path, metavar="PROOF/")
+
+    args = cli.parse_args()
+    match args.action:
+        case "compile":
+            compile_rtl(args.task)
+        case "cut":
+            cut_model(args.full, args.output, args.signals, args.require)
+        case "certify":
+            certify(args.full, args.cut, args.proof, args.local)
+        case "replay":
+            replay(args.proof)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
+        sys.exit(f"btor-mctp-driver: {error}")
